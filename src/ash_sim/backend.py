@@ -63,8 +63,8 @@ class NodeIpcBackend:
         env = os.environ.copy()
         env["ASH_GAME_VERSION"] = self._game_version
         command = [self._node_binary]
-        if self._solo_twenty and self._worker_script == default_rl_bridge_script():
-            env["ASH_SOLO_PROTOCOL_ROOT"] = str(installed_protocol(True))
+        if self._worker_script == default_rl_bridge_script():
+            env["ASH_PROTOCOL_ROOT"] = str(installed_protocol(self._solo_twenty))
             loader = self._worker_script.with_name("solo_rules.mjs")
             command.append("--import=" + loader.resolve().as_uri())
         self._proc = subprocess.Popen(

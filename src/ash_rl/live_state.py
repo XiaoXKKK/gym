@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ash_core.actions import ENTITY_VOCAB_SIZE
+from ash_core.config import SP_ROOT
 from ash_data.stronghold_loader import load_stronghold_protocol_dir
 
 Nonnegative = Annotated[int, Field(ge=0)]
@@ -154,7 +155,7 @@ class LiveEntity:
 
 _UNKNOWN = LiveEntity("", "unknown", 0, 0, 1)
 _EMPTY = LiveEntity("", "empty", 0, 0, 0)
-_DATA = Path(__file__).resolve().parents[2] / "third_party" / "stronghold-protocol" / "data"
+_DATA = SP_ROOT / "data"
 _VERSION = Path("versions/act3autochess-v3_1_1")
 _PREVIOUS_VERSION = Path("versions/act3autochess-v3_1")
 

@@ -9,7 +9,7 @@ import { installSteps } from './exact_steps.mjs';
 import { identifyProtocol } from './protocol_pin.mjs';
 
 const here = new URL('.', import.meta.url).href;
-const vendor = new URL('../../../third_party/stronghold-protocol/', here);
+const shared = new URL('../../../../sp/', here);
 const gym = process.env.ASH_AI_RUNTIME !== undefined;
 const profile = gym ? process.env.ASH_AI_RUNTIME : 'steps';
 const entry = new URL('./tactical_bridge.mjs', here);
@@ -20,7 +20,7 @@ if (gym && (!['reference', 'fast'].includes(profile) ||
 }
 
 const {root, pin} = gym ? selectProtocol(process.env.ASH_PROTOCOL_ROOT, process.env.ASH_EXPECTED_PIN)
-  : standalone(process.env.SP_REPO || fileURLToPath(vendor));
+  : standalone(process.env.SP_REPO || fileURLToPath(shared));
 
 function standalone(directory) {
   const root = realpathSync(directory);

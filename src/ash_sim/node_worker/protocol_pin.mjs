@@ -4,12 +4,8 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const revisions = new Map([
-  ['8a9a6df98ca8b122d8b269d31245f9437a17ddc247d38b7a598f30787c8d9f9c',
-   'f25db97670dc3562e12d36600449f99dc8d8e020'],
-  ['21d54c6eb231232d0046eda94653d68484b7b2e20d3c60e2a1ebef601a77e9a3',
-   '8772b8fc778f38d7cbeb5e588c0f8bd5d81d22d4'],
-]);
+export const revision = '845831401c01ed17c4ac7adcf87d679ac6a5969d';
+const expectedRules = '2ba9977f5ff387d21417dd3337c95cbd6f41d8a3a9db9dc21602d42a1dc55bf4';
 
 export function identifyProtocol(root) {
   const paths = [];
@@ -29,10 +25,9 @@ export function identifyProtocol(root) {
     hash.update(name + '\0').update(createHash('sha256').update(content).digest());
   }
   const rules_sha256 = hash.digest('hex');
-  const revision = revisions.get(rules_sha256);
-  if (!revision) {
+  if (rules_sha256 !== expectedRules) {
     throw Error('Unknown Stronghold-Protocol rules or data (' + rules_sha256 +
-                '). Use the clean pinned submodule or a supported checkout.');
+                '). Check the shared sp/ checkout and the local Gym rules pin.');
   }
   return { revision, rules_sha256 };
 }

@@ -60,7 +60,7 @@ const NUM_PRIMARY = 128;
 
 const DIRS = ['RIGHT', 'UP', 'DOWN', 'LEFT'];
 const DIR_TO_IDX = { RIGHT: 0, UP: 1, DOWN: 2, LEFT: 3 };
-const MAX_PREP_STEPS_PER_ROUND = 28;
+const STEP_FEATURE_SCALE = 28;
 const MAX_MOVES_PER_UNIT_PER_ROUND = 2;
 
 const F32_COUNT =
@@ -339,7 +339,7 @@ export function fillPrepMasks(ps, own, slots, masks, context) {
     primaryMask[UPGRADE] = 1;
   }
   const shopKey = shopSnapshotKey(own, mObj.round);
-  if (human || (context.freezeBlockedShopBySeat.get(pid) !== shopKey && own.shop?.slots?.some((s) => s && !s.sold))) {
+  if (human || context.timedPrep || (context.freezeBlockedShopBySeat.get(pid) !== shopKey && own.shop?.slots?.some((s) => s && !s.sold))) {
     primaryMask[FREEZE] = 1;
   }
 
@@ -388,9 +388,11 @@ export function fillPrepMasks(ps, own, slots, masks, context) {
 
   // Atomic place/move/swap unit(0..17) -> target_tile(0..35) with anti-loop constraints
   const boardFull = ps.deployCount >= ps.deployCap;
-  const seatMoves = context?.moveCountBySeat.get(pid);
-  const seatVisited = context?.visitedTilesBySeat.get(pid);
-  const seatSelfRot = context?.selfRotatedBySeat.get(pid);
+  // The clock already bounds repeated moves, rotations and revisits.
+  const history = context?.timedPrep ? null : context;
+  const seatMoves = history?.moveCountBySeat.get(pid);
+  const seatVisited = history?.visitedTilesBySeat.get(pid);
+  const seatSelfRot = history?.selfRotatedBySeat.get(pid);
   for (let u = 0; u < NUM_PLACE_UNITS; u++) {
     const piece = placePieces[u];
     if (!piece || (piece.kind !== 'chess' && piece.kind !== 'token')) continue;
@@ -563,7 +565,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
   const placeTileMaskFlat = new Uint8Array(NUM_PLACE_UNITS * NUM_TILES);
   const equipTargetMaskFlat = new Uint8Array(NUM_EQUIP * NUM_PLACE_UNITS);
   const prepSteps = prepStepsBySeat.get(pid) ?? 0;
-  const canPrepAct = kind === 'prep' && !ps._gate() && (views || prepSteps < MAX_PREP_STEPS_PER_ROUND);
+  const canPrepAct = kind === 'prep' && !ps._gate();
 
   if (kind === 'band') {
     for (let i = 0; i < optionActions.length; i++) primaryMask[PICK_OPTION_BASE + i] = 1;
@@ -613,7 +615,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
 
 
     }
-    if (own.canReady || prepSteps >= MAX_PREP_STEPS_PER_ROUND) {
+    if (own.canReady) {
       primaryMask[READY] = 1;
     }
   }
@@ -1260,7 +1262,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
     Math.min(3.0, liveHpMul / 5.0),
     Math.min(3.0, liveAtkMul / 3.0),
     liveSpdMul / 1.5,
-    prepSteps / MAX_PREP_STEPS_PER_ROUND,
+    prepSteps / STEP_FEATURE_SCALE,
     primaryMask[USE_COMMAND],
     optionActions.length > 0 ? 1.0 : 0.0,
     own.shop?.rewardOffer ? 1.0 : 0.0,
@@ -1378,6 +1380,19 @@ export function projectRecordedVisibility(raw, state, gd, pid) {
     raw.writeInt32LE(entityIdBucket(bonds[0]?.bondId), 4 * (F32_COUNT + I32_COUNT - NUM_WAVES - NUM_TEAMMATES + i));
   }
   projectVisible(raw);
+}
+
+// Some legality bits are also visible as policy features.
+export function clearPrepFeature(raw, primary) {
+  const shopStart = GLOBAL_DIM + NUM_TILES * TILE_FEAT_DIM + NUM_BONDS * BOND_FEAT_DIM;
+  if (primary < NUM_SHOP) {
+    raw.writeFloatLE(0, 4 * (shopStart + primary * SHOP_FEAT_DIM + 26));
+  } else if (primary === USE_COMMAND) {
+    raw.writeFloatLE(0, 4 * 29);
+  } else if (primary >= PICK_OPTION_BASE) {
+    const choices = shopStart + NUM_SHOP * SHOP_FEAT_DIM + NUM_UNITS * UNIT_FEAT_DIM;
+    raw.writeFloatLE(0, 4 * (choices + (primary - PICK_OPTION_BASE) * CHOICE_FEAT_DIM + 18));
+  }
 }
 
 // Update the action-dependent feature columns alongside the packed masks in v1 journals.

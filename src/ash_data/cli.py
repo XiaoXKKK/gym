@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from ash_core.config import SP_ROOT
 from ash_data.diff import diff_ir, render_diff_markdown
 from ash_data.pipeline import compile_from_ir_sources, load_ir, save_ir
 from ash_data.stronghold_loader import load_stronghold_protocol_dir
 from ash_data.version_workflow import audit_stronghold_version, render_version_profile_scaffold
 
-_DEFAULT_SP_ROOT = Path(__file__).resolve().parents[2] / "third_party" / "stronghold-protocol"
+_DEFAULT_SP_ROOT = SP_ROOT
 
 
 def build_parser() -> argparse.ArgumentParser:

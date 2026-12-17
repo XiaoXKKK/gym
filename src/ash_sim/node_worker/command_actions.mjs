@@ -7,7 +7,7 @@ export {encodeCommandObservation as encodeTacticalObservation};
 
 export function encodeCommandObservation(pid,kind,match,context) {
   const obs = baseObservation(pid,kind,match,context);
-  if (kind !== 'prep' || obs.optionActions.length || (context.prepStepsBySeat.get(pid) ?? 0) >= 28)
+  if (kind !== 'prep' || obs.optionActions.length)
     return obs;
   const ps = match.players.get(pid);
   if (!ps.command || ps._gate() ||

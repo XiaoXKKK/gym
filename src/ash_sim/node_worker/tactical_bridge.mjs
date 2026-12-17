@@ -44,6 +44,7 @@ const {
   recordTacticalMove, makeRng, indexToRC, seatStateKey, shopSnapshotKey, encodeTacticalObservation,
   mapBotIntentToTacticalTuple, computeDangerHpPenalty, computeTerminalBossRewards, tacticalReturns,
 } = await import('./tactical_encoding.mjs');
+const { newPrepClock, actionMs, applyPrepClock } = await import('./prep_clock.mjs');
 
 const { Match } = await import(modUrl('server/match/Match.js'));
 const { VirtualScheduler } = await import(modUrl('server/match/scheduler.js'));
@@ -108,6 +109,7 @@ let lastRoundBySeat = new Map();
 let prepRoundBySeat = new Map();
 let lastLpBySeat = new Map();
 let prepStepsBySeat = new Map();
+const prepClocks = new Map();
 let moveCountBySeat = new Map(); // pid -> Map(uid -> count this round)
 let visitedTilesBySeat = new Map(); // pid -> Map(uid -> Set("r,c") left this round)
 let selfRotatedBySeat = new Map(); // pid -> Set(uid) already placed/rotated in place
@@ -469,12 +471,30 @@ function advanceUntilDecision(maxVirtualSteps = 600000) {
       const ps = match.players.get(pid);
       const kind = decisionKind(match, ps);
       if (kind) {
-        activePlayerId = pid;
         if (kind === 'prep' && (prepRoundBySeat.get(pid) ?? 0) !== match.round) {
           prepRoundBySeat.set(pid, match.round);
           resetSeatRoundTrackers(pid);
         }
-        return { kind: 'decision', next: { playerId: pid, kind } };
+        let obs;
+        if (kind === 'prep') {
+          if (prepClocks.get(pid)?.round !== match.round) {
+            prepClocks.set(pid, newPrepClock(match.gd, match.round));
+          }
+          const clock = prepClocks.get(pid);
+          if (clock.expired) continue;
+          obs = buildTacticalObservation(pid, kind, match, clock);
+          if (!applyPrepClock(obs, clock)) {
+            // Wait for other seats. SP handles the deadline, including pending choices.
+            clock.expired = true;
+            clock.remaining = 0;
+            if (!match.deadline) {
+              match.setDeadline(clock.total / 1000, () => match.prepDeadline(), { silent: true });
+            }
+            continue;
+          }
+        }
+        activePlayerId = pid;
+        return { kind: 'decision', next: { playerId: pid, kind }, obs };
       }
     }
 
@@ -499,8 +519,9 @@ function advanceUntilDecision(maxVirtualSteps = 600000) {
   return { kind: 'done', next: null };
 }
 
-function buildTacticalObservation(pid, kind, mObj = match) {
+function buildTacticalObservation(pid, kind, mObj = match, clock = null) {
   const obs = encodeTacticalObservation(pid, kind, mObj, {
+    timedPrep: Boolean(clock),
     idBuckets, currentModeCfg, prepStepsBySeat, moveCountBySeat, visitedTilesBySeat,
     selfRotatedBySeat, freezeBlockedShopBySeat, commandBlockedStateBySeat, bandMaskOverrideBySeat,
   });
@@ -670,7 +691,7 @@ function buildNeedSurrogateResponse() {
 }
 
 function finalizeStepResponse(ctx, adv) {
-  const { actingPid, actingSeat, execRes, primary } = ctx;
+  const { actingPid, actingSeat, execRes } = ctx;
   const next = adv.next;
   const nextPid = next?.playerId || actingPid;
   const ps = match.players.get(actingPid);
@@ -682,7 +703,6 @@ function finalizeStepResponse(ctx, adv) {
   const bossRound = Math.max(1, Number(match?.gd?.bossRound || 14));
   const killRatioBonus = Number(rc.kill_ratio_bonus ?? 0.03);
   const dangerScale = Number(rc.low_hp_danger_scale ?? 1.0);
-  const prepWastePen = Number(rc.prep_waste_penalty ?? 0.002);
 
   let coopReward = 0.0;
   let compReward = 0.0;
@@ -701,12 +721,6 @@ function finalizeStepResponse(ctx, adv) {
   }
   if (nowLp < prevLp) {
     coopReward -= computeDangerHpPenalty(prevLp, nowLp, dangerScale);
-  }
-  const seatPrepSteps = prepStepsBySeat.get(actingPid) ?? 0;
-  const isRedundantPrepAct =
-    primary === REFRESH || (primary >= PLACE_BASE && primary < READY);
-  if (isRedundantPrepAct && seatPrepSteps > 20) {
-    coopReward -= prepWastePen;
   }
   if (execRes?.wasted) coopReward -= 0.005;
   if (!execRes?.ok && !execRes?.noop) coopReward -= 0.01;
@@ -728,7 +742,7 @@ function finalizeStepResponse(ctx, adv) {
 
   lastRoundBySeat.set(actingPid, nowRound);
   lastLpBySeat.set(actingPid, nowLp);
-  const obs = buildTacticalObservation(nextPid, terminated ? null : next?.kind || null);
+  const obs = adv.obs ?? buildTacticalObservation(nextPid, terminated ? null : next?.kind || null);
 
   const pSummary = summary?.players?.find((p) => p.playerId === actingPid);
   const teamBossDmg = (summary?.players || []).reduce(
@@ -776,7 +790,10 @@ function finalizeStepResponse(ctx, adv) {
       acting_seat: actingSeat,
       decision_kind: next?.kind ?? null,
       round: nowRound,
-      prep_steps: seatPrepSteps,
+      prep_steps: ctx.prepSteps ?? 0,
+      prep_action_s: (ctx.cost ?? 0) / 1000,
+      prep_timed_out: ctx.clock?.expired ?? false,
+      ...clockInfo(nextPid, next?.kind),
       coop_reward: coopReward,
       comp_reward: compReward,
       victory: summary ? Boolean(summary.victory) : null,
@@ -809,7 +826,16 @@ function finalizeStepResponse(ctx, adv) {
   };
 }
 
+function clockInfo(pid, kind) {
+  const clock = kind === 'prep' ? prepClocks.get(pid) : null;
+  return {
+    prep_total_s: (clock?.total ?? 0) / 1000,
+    prep_remaining_s: (clock?.remaining ?? 0) / 1000,
+  };
+}
+
 function handleReset(msg) {
+  prepClocks.clear();
   trackSettlement = false;
   lastSettlement = null;
   if (match) {
@@ -991,7 +1017,7 @@ function handleReset(msg) {
   }
   const adv = advanceUntilDecision();
   const pid = adv.next?.playerId || controlledIds[0];
-  const obs = buildTacticalObservation(pid, adv.next?.kind || null);
+  const obs = adv.obs ?? buildTacticalObservation(pid, adv.next?.kind || null);
   return {
     _binPayload: obs.binBuf,
     status: 'ok',
@@ -1010,6 +1036,7 @@ function handleReset(msg) {
       start_round: actualStartRound,
       round: Number(match.round || 1),
       decision_kind: adv.next?.kind || null,
+      ...clockInfo(pid, adv.next?.kind),
       teammate_visibility: String(currentModeCfg?.teammate_visibility || 'visible'),
     },
   };
@@ -1027,7 +1054,7 @@ function decisionState() {
     match.sched._q.map(({ id, at, every, cancelled }) => [id, at, every, cancelled]),
     prepStepsBySeat, moveCountBySeat, visitedTilesBySeat, selfRotatedBySeat,
     freezeBlockedShopBySeat, commandBlockedStateBySeat, lastRoundBySeat, lastLpBySeat,
-    lastBattleStatsBySeat, summary,
+    lastBattleStatsBySeat, prepClocks, summary,
   ];
   const encoded = JSON.stringify(state, (_, value) =>
     value instanceof Map || value instanceof Set ? [...value] : value);
@@ -1045,13 +1072,22 @@ function handleStep(msg) {
   const psBefore = match.players.get(actingPid);
   const actingSeat = Number(psBefore?.seat ?? 0);
   const primNum = Number(msg.primary);
-  const execRes = executeTacticalAction(
+  const clock = decisionKind(match, psBefore) === 'prep' ? prepClocks.get(actingPid) : null;
+  const duration = clock ? actionMs(primNum, lastObsMetaBySeat.get(actingPid).options) : 0;
+  const wait = clock && primNum === READY && duration > clock.remaining;
+  const cost = wait ? clock.remaining : duration;
+  if (clock && (clock.expired || cost > clock.remaining)) {
+    throw Error('Action exceeds remaining preparation time');
+  }
+  const execRes = wait ? { ok: true } : executeTacticalAction(
     actingPid,
     primNum,
     Number(msg.arg_slot ?? 0),
     Number(msg.arg_dir ?? 0)
   );
-  const ctx = { actingPid, actingSeat, execRes, primary: primNum };
+  if (clock) clock.remaining -= cost;
+  const ctx = { actingPid, actingSeat, execRes, clock, cost,
+    prepSteps: clock ? prepStepsBySeat.get(actingPid) : 0 };
   const adv = advanceUntilDecision();
   if (adv.kind === 'need_surrogate') {
     pausedStepCtx = ctx;

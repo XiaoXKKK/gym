@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
-from ash_core.config import DEFAULT_GAME_VERSION
+from ash_core.config import DEFAULT_GAME_VERSION, SP_ROOT
 
 
 def solo_twenty(mode: dict[str, Any]) -> bool:
@@ -17,19 +16,13 @@ def solo_twenty(mode: dict[str, Any]) -> bool:
 
 
 def protocol_directory(solo: bool = False) -> Path:
-    var = "ASH_SOLO_PROTOCOL_ROOT" if solo else "ASH_PROTOCOL_ROOT"
-    name = "stronghold-protocol-solo" if solo else "stronghold-protocol"
-    return Path(
-        os.environ.get(var) or Path(__file__).resolve().parents[2] / "third_party" / name
-    ).resolve()
+    return SP_ROOT.resolve()
 
 
 def installed_protocol(solo: bool, explicit: Path | None = None) -> Path:
-    root = (explicit or protocol_directory(solo)).resolve()
+    root = protocol_directory(solo)
+    if explicit is not None and explicit.resolve() != root:
+        raise ValueError(f"This workspace requires the shared Stronghold-Protocol at {root}")
     if not (root / "server/match/Match.js").is_file():
-        var = "ASH_SOLO_PROTOCOL_ROOT" if solo else "ASH_PROTOCOL_ROOT"
-        raise FileNotFoundError(
-            f"Missing Stronghold-Protocol at {root}. Initialize the Git submodules "
-            f"or set {var} to the pinned checkout."
-        )
+        raise FileNotFoundError(f"Missing shared Stronghold-Protocol at {root}")
     return root

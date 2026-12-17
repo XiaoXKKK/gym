@@ -7,20 +7,14 @@ import {registerHooks} from 'node:module';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
+import {revision as sharedRevision} from './protocol_pin.mjs';
+
 const pins = new Map([
-  ['battle/lifecycle', '281ffc3f497822ce72b788d1ddd12f1a0c7a663174b1ca07e68694e72d161b32'],
+  ['battle/lifecycle', '29d89b4e075ebeafd3e254782a01652a74487fc0b2d39500330e36df1dfa0ef3'],
   ['battle/status', '64790339a4d26f0fd792bfe02de15e9dde6506a7e5350b542d30f7fb9d84c8c3'],
   ['battle/hooks', '45ae6be80b63ca20003839c63c251d66fe041d0963d2bfee79410d35253ce325'],
-  ['ai', 'ef443c11e04cbaaec7b0c5b881acd910598753eac56353727009f5610c035bb5'],
-  ['skills', '211bb1ab4ec904b8ad528b44f68d764f1e552aa8214e9d50448a4335ee1a2bb3'],
-  ['units', 'b83434ae1938b6c7862d0a7bf3dc1e6ddf5b356703cd35d71e833b16520bf748'],
-]);
-
-// The second audited revision adds cast checks after cooldown. Keep the three
-// associated inputs together. Never accept a mixture of the two revisions.
-const updated = new Map([...pins,
   ['ai', 'fab80dd003658261f11e92b1baf3f97f0b75ed95e925d104b7cb654b50bab112'],
-  ['skills', '625a4d11f52f06ec26975c5835844663edadb4d90fe3937fc4c79583c5a8e6cf'],
+  ['skills', '6fa1cca988d47617163e38219c5827dfd281aaa6a7fed0014aaa196d81cbed06'],
   ['units', '95683382fdf07487f908a4e3119034b629087780263b838f8739da7c9443dde6'],
 ]);
 
@@ -119,9 +113,9 @@ const passes = new Map([
   ['one',['battle/hooks',singleton]],
 ]);
 
-export function installSteps(preset, base = resolve('third_party/stronghold-protocol/server/sim'), ready, revision = 'f25db976') {
-  const expected = revision === 'f25db976' ? pins : revision === '8772b8fc' ? updated : null;
-  if (!expected) throw Error('Unsupported step revision');
+export function installSteps(preset, base, ready, revision) {
+  if (revision !== sharedRevision.slice(0, 8)) throw Error('Unsupported step revision');
+  const expected = pins;
   const components = preset === 'all' ? [...passes.keys()] : preset.split('+');
   if (!components.length || new Set(components).size !== components.length ||
       components.some(x => !passes.has(x))) throw Error('Unknown step preset');

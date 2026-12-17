@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic import model_validator
 
 from ash_core.loadouts import resolve_diy_config, resolve_loadout_config
+
+
+SP_ROOT = Path(__file__).resolve().parents[3] / "sp"
 
 
 class DifficultyMode(StrEnum):
@@ -237,6 +242,23 @@ DEFAULT_CURRICULUM_STAGES: tuple[CurriculumStage, ...] = (
 DEFAULT_GAME_VERSION = "act3autochess@V3_1_1"
 
 
+def _mumu_roster() -> dict[str, Any]:
+    """Pin the controlled seats even when a training CLI requests the legacy meta preset."""
+    import json
+
+    root = SP_ROOT.parent / "loadouts" / "mumu-v3_1_1"
+    loadout = json.loads((root / "loadout.json").read_text(encoding="utf8"))
+    diy = json.loads((root / "diy.json").read_text(encoding="utf8"))
+    if len(loadout) != 142 or len(diy) != 4 or any(
+        set(entry) != {"skill", "module"} or entry["skill"] not in (0, 1, 2)
+        or not entry["module"] for entry in loadout.values()
+    ):
+        raise ValueError("Incomplete MuMu roster for V3_1_1")
+    return dict(
+        loadout_preset="default", diy_preset="none", loadout_overrides=loadout, diy_overrides=diy
+    )
+
+
 class ModeConfig(BaseModel):
     """Rule parameters for Ultimate & Alliance Stronghold Protocol simulations."""
 
@@ -266,6 +288,15 @@ class ModeConfig(BaseModel):
     diy_overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
     tick_rate: TickRateConfig = Field(default_factory=TickRateConfig)
     reward: RewardConfig = Field(default_factory=RewardConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def use_workspace_roster(cls, values: Any) -> Any:
+        if isinstance(values, dict) and (
+            values.get("game_version", DEFAULT_GAME_VERSION) == "act3autochess@V3_1_1"
+        ):
+            return {**values, **_mumu_roster()}
+        return values
 
     def resolved_loadout(self) -> dict[str, dict[str, Any]]:
         """Return effective operator skill/module loadout map passed to Stronghold-Protocol."""

@@ -124,8 +124,6 @@ class TacticalNodeBackend:
         if self._runtime is not None:
             root = installed_protocol(self._solo_twenty, self._protocol_root)
             env.pop("ASH_EXPECTED_PIN", None)
-            if self._solo_twenty and self._protocol_root is None:
-                env["ASH_EXPECTED_PIN"] = "8772b8fc"
             env.pop("ASH_MATCH_LIBRARY", None)
             env.pop("NODE_OPTIONS", None)
             env.pop("OPEN32_EVENTS", None)
@@ -138,8 +136,8 @@ class TacticalNodeBackend:
             env["ASH_AI_RUNTIME"] = self._runtime
             env["ASH_PROTOCOL_ROOT"] = str(root.resolve())
             env["ASH_EXACT_FIELD_THREADS"] = str(self._parallel_fields)
-        if self._runtime is None and self._solo_twenty:
-            env["ASH_SOLO_PROTOCOL_ROOT"] = str(installed_protocol(True))
+        else:
+            env["ASH_PROTOCOL_ROOT"] = str(installed_protocol(self._solo_twenty))
             command.append("--import=" + self._script.with_name("solo_rules.mjs").as_uri())
         if self._command_actions:
             command += ["--import", self._script.with_name("command_loader.mjs").as_uri()]

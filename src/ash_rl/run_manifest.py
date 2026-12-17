@@ -8,12 +8,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from ash_core.config import ModeConfig
+from ash_core.config import SP_ROOT, ModeConfig
 from ash_core.shard_metadata import TACTICAL_ENCODING
 from ash_rl.tactical_eval import rule_fingerprint
 
 ROOT = Path(__file__).resolve().parents[2]
-ENGINE = ROOT / "third_party/stronghold-protocol"
+ENGINE = SP_ROOT
 BC_FILES = ("meta.json", "rows.jsonl", "obs_bin.u8", "actions.i64", "ret_comp.f32", "ret_coop.f32")
 
 

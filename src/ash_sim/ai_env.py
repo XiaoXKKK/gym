@@ -88,6 +88,8 @@ def _observation_space() -> spaces.Dict:
             bound = float(np.finfo(np.float32).max)
             entries[name] = spaces.Box(-bound, bound, field.shape, np.float32)
     entries["active_seat"] = spaces.Box(0, 3, (1,), np.int8)
+    for name in ("prep_total_s", "prep_remaining_s"):
+        entries[name] = spaces.Box(0, float(np.finfo(np.float32).max), (1,), np.float32)
     entries["action_mask"] = spaces.MultiBinary(NUM_ACTIONS)
     return spaces.Dict(entries)
 
@@ -103,7 +105,7 @@ def ai_mode(scenario: Scenario = "alliance") -> ModeConfig:
         num_seats=1 if solo else 4,
         teammate_strategies=("mixed",),
         teammate_visibility=TeammateVisibility.VISIBLE,
-        loadout_preset="meta_v3_1_1",
+        game_version="act3autochess@V3_1_1",
         tick_rate=TickRateConfig(boss_fps=30),
     )
 
@@ -180,6 +182,10 @@ class StrongholdEnv(gym.Env[dict[str, Any], np.int64]):
         # independent arrays if an agent retains or edits an earlier observation.
         obs = tac.unpack_tactical_observation(self._frame.copy())
         obs["active_seat"] = np.array([self._seat], dtype=np.int8)
+        # The same clock is visible to policies consuming the packed training frame.
+        for col, name in enumerate(("prep_total_s", "prep_remaining_s"), start=62):
+            seconds = round(float(obs["global_vec"][col]) * 100, 3)
+            obs[name] = np.array([seconds], dtype=np.float32)
         if terminal:
             # The internal bridge puts a dummy Ready in the last observation.
             # A terminal Gymnasium state has no available action.
@@ -220,15 +226,20 @@ class StrongholdEnv(gym.Env[dict[str, Any], np.int64]):
         triple = decode_action(choice)
         if not self._mask[choice]:
             # An unmasked library may sample any action in Discrete. Never
-            # substitute another action or consume the per-round action budget.
+            # substitute another action or advance the preparation clock.
+            obs = self._observe()
             return (
-                self._observe(),
+                obs,
                 0.0,
                 False,
                 False,
                 {
                     "exec_ok": False,
                     "exec_error": "MASKED_ACTION",
+                    "prep_total_s": round(float(obs["prep_total_s"][0]), 3),
+                    "prep_remaining_s": round(float(obs["prep_remaining_s"][0]), 3),
+                    "prep_action_s": 0.0,
+                    "prep_timed_out": False,
                     "acting_seat": self._seat,
                     "active_seat": self._seat,
                     "round": self._round,
