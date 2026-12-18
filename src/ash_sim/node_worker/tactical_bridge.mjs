@@ -19,6 +19,7 @@
 import { createHash } from 'node:crypto';
 import readline from 'node:readline';
 import { resolveReadyChoices } from './tactical_ready.mjs';
+import { trackBossRounds, bossOutcome } from './boss_metrics.mjs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -114,6 +115,7 @@ let moveCountBySeat = new Map(); // pid -> Map(uid -> count this round)
 let visitedTilesBySeat = new Map(); // pid -> Map(uid -> Set("r,c") left this round)
 let selfRotatedBySeat = new Map(); // pid -> Set(uid) already placed/rotated in place
 let lastBattleStatsBySeat = new Map(); // pid -> { killRatio, lpLoss, round }
+let exactBattleStatsBySeat = new Map(); // pid -> { killRatio, lpLoss, round } from Match.settle()
 let freezeBlockedShopBySeat = new Map();
 let commandBlockedStateBySeat = new Map();
 let bandMaskOverrideBySeat = new Map();
@@ -149,6 +151,30 @@ function recordBattleStatsFromResult(res, roundNum) {
     const counted = (pp.leaked || []).filter((l) => l && l.counted !== false).length;
     lastBattleStatsBySeat.set(pid, { killRatio, lpLoss: counted, round: Number(roundNum || 1) });
   }
+}
+
+function trackRoundStats(m) {
+  const origSettle = m.settle;
+  if (typeof origSettle !== 'function') return;
+  m.settle = function (plan, uniteResult) {
+    const roundNum = Number(this.round || 1);
+    const beforeLp = new Map();
+    for (const ps of this.alivePlayers()) {
+      beforeLp.set(ps.playerId, Math.max(0, Number(ps.lp || 0)));
+    }
+    const ret = origSettle.call(this, plan, uniteResult);
+    for (const [pid, lpBefore] of beforeLp.entries()) {
+      const ps = this.players.get(pid);
+      const pp = this.lastResults?.get(pid);
+      const tot = Math.max(1, Number(pp?.total || 0));
+      const kil = Math.max(0, Number(pp?.killed || 0));
+      const killRatio = Math.min(1.0, kil / tot);
+      const lpAfter = Math.max(0, Number(ps?.lp || 0));
+      const lpLoss = Math.max(0, lpBefore - lpAfter);
+      exactBattleStatsBySeat.set(pid, { killRatio, lpLoss, round: roundNum });
+    }
+    return ret;
+  };
 }
 
 function decisionKind(m, ps) {
@@ -704,8 +730,17 @@ function finalizeStepResponse(ctx, adv) {
   const killRatioBonus = Number(rc.kill_ratio_bonus ?? 0.03);
   const dangerScale = Number(rc.low_hp_danger_scale ?? 1.0);
 
+  const terminated = Boolean(summary) || next === null;
   let coopReward = 0.0;
   let compReward = 0.0;
+  let infoBattleStat = null;
+  if (nowRound > prevRound || terminated) {
+    const eb = exactBattleStatsBySeat.get(actingPid);
+    if (eb) {
+      exactBattleStatsBySeat.delete(actingPid);
+      infoBattleStat = eb;
+    }
+  }
   if (ps?.alive && nowRound > prevRound) {
     const baseClear = Number(rc.round_clear_bonus ?? 0.12);
     const useConvex = rc.round_clear_convex !== false;
@@ -717,6 +752,7 @@ function finalizeStepResponse(ctx, adv) {
     if (bStat) {
       lastBattleStatsBySeat.delete(actingPid);
       coopReward += killRatioBonus * bStat.killRatio;
+      if (!infoBattleStat) infoBattleStat = bStat;
     }
   }
   if (nowLp < prevLp) {
@@ -725,7 +761,6 @@ function finalizeStepResponse(ctx, adv) {
   if (execRes?.wasted) coopReward -= 0.005;
   if (!execRes?.ok && !execRes?.noop) coopReward -= 0.01;
 
-  const terminated = Boolean(summary) || next === null;
   let terminalByPid = null;
   if (terminated) {
     if (summary) {
@@ -750,9 +785,9 @@ function finalizeStepResponse(ctx, adv) {
     0
   );
   const bossMaxHp = Math.max(0, Number(match?.bossPool?.maxHp || 0));
-  // A hidden round has a new pool. Reaching it means the R14 pool was cleared.
-  const bossPoolProgress = summary?.victory ? 1.0 :
-    bossMaxHp > 0 ? Math.max(0, Math.min(1, 1 - match.bossPool.hp / bossMaxHp)) : 0.0;
+  // SP victory only means the assault was won. The hidden pool can still have HP.
+  const bossPoolProgress = bossMaxHp > 0
+    ? Math.max(0, Math.min(1, 1 - match.bossPool.hp / bossMaxHp)) : 0.0;
   const myTerm = terminalByPid?.[actingPid] || null;
   const seatCoop = {};
   const seatComp = {};
@@ -798,6 +833,7 @@ function finalizeStepResponse(ctx, adv) {
       comp_reward: compReward,
       victory: summary ? Boolean(summary.victory) : null,
       has_full_summary: Boolean(summary),
+      ...(summary ? bossOutcome(match, summary) : {}),
       ...(terminated ? {
         exact_engine: match.BattleClass === Battle,
         surrogate_battles: surrogateBattles,
@@ -805,6 +841,9 @@ function finalizeStepResponse(ctx, adv) {
         handler_errors: Number(match.dispatcher?.errors || 0) + match.sched.errors.length,
       } : {}),
       rounds_passed: summary ? Number(summary.roundsPassed || 0) : nowRound - 1,
+      last_battle_kill_ratio: infoBattleStat ? infoBattleStat.killRatio : null,
+      last_battle_lp_loss: infoBattleStat ? infoBattleStat.lpLoss : null,
+      last_battle_round: infoBattleStat ? infoBattleStat.round : null,
       boss_damage: Number(pSummary?.stats?.bossDamage || 0),
       team_boss_damage: teamBossDmg,
       boss_pool_progress: bossPoolProgress,
@@ -851,6 +890,7 @@ function handleReset(msg) {
   visitedTilesBySeat = new Map();
   selfRotatedBySeat = new Map();
   lastBattleStatsBySeat = new Map();
+  exactBattleStatsBySeat = new Map();
   freezeBlockedShopBySeat = new Map();
   commandBlockedStateBySeat = new Map();
   bandMaskOverrideBySeat = new Map();
@@ -957,6 +997,8 @@ function handleReset(msg) {
         summary = s;
       },
     });
+    trackBossRounds(match);
+    trackRoundStats(match);
     configureTrainingWorker(match, msg.training_worker === true && !msg.exact_engine);
     applyBotPresets(match, seats);
     match.start();
@@ -999,6 +1041,7 @@ function handleReset(msg) {
     surrogateProb = targetSurrogateProb;
     collectAudit = targetCollectAudit;
     lastBattleStatsBySeat = new Map();
+    exactBattleStatsBySeat = new Map();
     pendingAudit = [];
     if (!handedOver) {
       spawnMatch(seed, false);
@@ -1127,6 +1170,7 @@ function handleCollectTacticalBcEpisode(msg) {
   visitedTilesBySeat = new Map();
   selfRotatedBySeat = new Map();
   lastBattleStatsBySeat = new Map();
+  exactBattleStatsBySeat = new Map();
   freezeBlockedShopBySeat = new Map();
   commandBlockedStateBySeat = new Map();
   bandMaskOverrideBySeat = new Map();

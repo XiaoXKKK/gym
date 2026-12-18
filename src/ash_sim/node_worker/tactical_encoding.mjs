@@ -114,15 +114,92 @@ function makeRng(seed) {
   };
 }
 
-function entityIdBucket(rawId) {
-  if (!rawId) return 0;
-  const s = String(rawId);
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
+const _CATALOG_VOCAB_CACHE = new WeakMap();
+
+function lexCmp(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function makeIndexMap(keys) {
+  const m = new Map();
+  for (let i = 0; i < keys.length; i++) m.set(keys[i], 2 + i);
+  return m;
+}
+
+function getCatalogVocab(gd) {
+  const raw = gd?.raw || {};
+  let cached = _CATALOG_VOCAB_CACHE.get(raw);
+  if (cached) return cached;
+
+  const chessBases = new Set();
+  for (const rec of Object.values(raw.chess || {})) {
+    if (rec && typeof rec.baseId === 'string' && rec.baseId) chessBases.add(rec.baseId);
   }
-  return 2 + ((h >>> 0) % 2046);
+  const chessMap = makeIndexMap([...chessBases].sort(lexCmp));
+  const itemMap = makeIndexMap(Object.keys(raw.items || {}).sort(lexCmp));
+  const tokenMap = makeIndexMap(Object.keys(raw.tokens || {}).sort(lexCmp));
+  const bandMap = makeIndexMap(Object.keys(raw.bands || {}).sort(lexCmp));
+  const bondIds = Array.isArray(gd?.bondIds)
+    ? [...gd.bondIds]
+    : Object.keys(raw.bonds || {}).sort((a, b) => {
+        const ia = Number(raw.bonds[a]?.identifier ?? 99);
+        const ib = Number(raw.bonds[b]?.identifier ?? 99);
+        return ia - ib || lexCmp(a, b);
+      });
+  const bondMap = makeIndexMap(bondIds);
+  const enemyMap = makeIndexMap(Object.keys(raw.enemies || {}).sort(lexCmp));
+  const stageMap = makeIndexMap(Object.keys(raw.stages || {}).sort(lexCmp));
+  const bossMap = makeIndexMap(Object.keys(raw.bosses || {}).sort(lexCmp));
+
+  const tileKeys = new Set(['tile_forbidden']);
+  for (const st of Object.values(raw.stages || {})) {
+    for (const tdef of Object.values(st?.tiles || {})) {
+      if (tdef && tdef.tileKey) tileKeys.add(String(tdef.tileKey));
+    }
+  }
+  const tileMap = makeIndexMap([...tileKeys].sort(lexCmp));
+
+  const cardKeys = new Set(Object.keys(raw.effects || {}));
+  const walkChoices = (obj) => {
+    if (Array.isArray(obj)) {
+      for (const x of obj) walkChoices(x);
+    } else if (obj && typeof obj === 'object') {
+      for (const [k, v] of Object.entries(obj)) {
+        if ((k === 'id' || k === 'effectId' || k === 'choiceId') && typeof v === 'string' && v) {
+          cardKeys.add(v);
+        }
+        walkChoices(v);
+      }
+    }
+  };
+  walkChoices(raw.choices || {});
+  for (const b of Object.values(raw.bands || {})) {
+    if (b?.effectId) cardKeys.add(String(b.effectId));
+    for (const sk of b?.skills || []) {
+      if (sk?.effectId) cardKeys.add(String(sk.effectId));
+    }
+  }
+  const cardMap = makeIndexMap([...cardKeys].sort(lexCmp));
+
+  const lookup = (map) => (rawId) => {
+    if (!rawId) return 0;
+    const hit = map.get(String(rawId));
+    return hit !== undefined ? hit : 1;
+  };
+  cached = {
+    chess: lookup(chessMap),
+    item: lookup(itemMap),
+    token: lookup(tokenMap),
+    band: lookup(bandMap),
+    bond: lookup(bondMap),
+    enemy: lookup(enemyMap),
+    tile: lookup(tileMap),
+    stage: lookup(stageMap),
+    boss: lookup(bossMap),
+    card: lookup(cardMap),
+  };
+  _CATALOG_VOCAB_CACHE.set(raw, cached);
+  return cached;
 }
 
 function tileIndex(r, c) {
@@ -535,18 +612,21 @@ function encodeWave(gd, roundIndex, own, waveObj, full, bucket) {
 
 function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
   const { currentModeCfg, prepStepsBySeat, commandBlockedStateBySeat, bandMaskOverrideBySeat } = context;
-  const cache = context.idBuckets;
-  const bucket = cache ? (id) => {
-    if (!cache.has(id)) cache.set(id, entityIdBucket(id));
-    return cache.get(id);
-  } : entityIdBucket;
   const ps = mObj.players.get(pid);
   const gd = ps?.gd || mObj.gd;
+  const vocab = getCatalogVocab(gd);
   const pub = views?.public ?? mObj.publicView();
   const own = views?.own ?? ps.privateView();
   const digest = kind ? aiDigest(mObj, ps, kind, pub, own, null) : { actions: [] };
   const actions = digest.actions || [];
-  const optionActions = kind ? buildOptionIntents(kind, actions) : [];
+  // SP blocks Ready while a command replacement is pending, but aiDigest
+  // omits these cards. Use the same public draft as the manual picker.
+  const draft = kind === 'prep' && !ps._gate() ? own.commandDraft : null;
+  const optionActions = draft?.cards?.length
+    ? draft.cards.slice(0, NUM_CHOICES).map((card, idx) => ({
+        intent: { t: 'g.commandChoice', choiceId: draft.id, idx }, text: card.effectId,
+      }))
+    : kind ? buildOptionIntents(kind, actions) : [];
   const profile = currentModeCfg?.teammate_visibility ?? visibility.default_mode;
   const isBlind = profile === 'blind';
   const full = profile === 'full';
@@ -840,7 +920,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       0.0,
       0.0,
     ]);
-    teammateIds.push(bucket(full ? tm.bandId || topB?.bondId : topB?.bondId));
+    teammateIds.push(full && tm.bandId ? vocab.band(tm.bandId) : vocab.bond(topB?.bondId));
     teammateMask.push(1);
   }
 
@@ -892,7 +972,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
     const hashedItems = [0, 0, 0, 0];
     for (let k = 0; k < itemsArr.length; k++) {
       const itId = typeof itemsArr[k] === 'string' ? itemsArr[k] : itemsArr[k]?.id || '';
-      if (k < MAX_UNIT_ITEMS) hashedItems[k] = bucket(itId);
+      if (k < MAX_UNIT_ITEMS) hashedItems[k] = vocab.item(itId);
       const irec = gd.item(itId);
       const ibb = irec?.stats || irec?.bb || {};
       itemAtk += Number(ibb.atk || ibb.ATK || 0);
@@ -934,7 +1014,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       areaCode === 1 ? 1.0 : 0.0,
       areaCode === 2 ? 1.0 : 0.0,
       isChess ? 1.0 : isToken ? 0.5 : 0.0,
-      Number(isChess ? gd.tierOf(p.id) || 1 : 1) / 6.0,
+      Number(isChess ? gd.tierOf(p.id) || 1 : p.kind === 'item' ? rec?.tier || 1 : 1) / 6.0,
       golden ? 1.0 : 0.0,
       Math.min(1.0, itemsArr.length / maxSlots),
       maxSlots / 4.0,
@@ -974,7 +1054,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       tm ? tm.isSpd : 0.0,
       ti >= 0 && isGroundRoute[ti] ? 1.0 : 0.0,
     ]);
-    unitIds.push(bucket(base));
+    unitIds.push(isChess ? vocab.chess(base) : isToken ? vocab.token(p.id) : vocab.item(p.id));
     unitItemIds.push(hashedItems);
     unitMask.push(1);
   };
@@ -1019,7 +1099,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       Math.min(5.0, allyAirCover[ti]),
       Math.min(1.0, allyHealCover[ti] / 3.0),
     ]);
-    tileIds.push(bucket(tm.tKey));
+    tileIds.push(vocab.tile(tm.tKey));
   }
 
   // ---- Bond tokens (26x18) ----
@@ -1064,7 +1144,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       0.0,
       0.0,
     ]);
-    bondIds.push(bucket(bId));
+    bondIds.push(vocab.bond(bId));
     bondMask.push(1);
   }
 
@@ -1094,7 +1174,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       isChess ? 1.0 : 0.0,
       isChess ? 0.0 : 1.0,
       Number(s.price || 0) / 10.0,
-      Number(isChess ? gd.tierOf(s.id) || 1 : 1) / 6.0,
+      Number(isChess ? gd.tierOf(s.id) || 1 : rec?.tier || 1) / 6.0,
       s.frozen ? 1.0 : 0.0,
       s.price <= own.funds ? 1.0 : 0.0,
       (PROF_INDEX[rec?.profession] || 0) / 8.0,
@@ -1119,7 +1199,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       primaryMask[BUY_BASE + i],
       0.0,
     ]);
-    shopIds.push(bucket(base));
+    shopIds.push(isChess ? vocab.chess(base) : vocab.item(s.id));
     shopMask.push(1);
   }
 
@@ -1138,8 +1218,9 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       token[10] = extra.price / 10;
       token[11] = (gd.item(extra.id)?.tier || 1) / 6;
       token[18] = primaryMask[PICK_OPTION_BASE + i];
+      token[19] = 1.0;
       choiceTokens.push(token);
-      choiceIds.push(bucket(extra.id));
+      choiceIds.push(vocab.item(extra.id));
       choiceMask.push(1);
       continue;
     }
@@ -1156,7 +1237,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
     const card =
       kind === 'card'
         ? pub.sp?.cards?.find((c) => c.idx === intent.idx)
-        : own.personalChoice?.cards?.[intent.idx];
+        : t === 'g.commandChoice' ? draft?.cards?.[intent.idx] : own.personalChoice?.cards?.[intent.idx];
     const rewardSlot = t === 'g.reward' ? own.shop?.rewardOffer?.slots?.[intent.idx] : null;
     const entityKey = intent.bandId || rewardSlot?.id || card?.effectId || card?.id || act.text || act.id;
     const bandBonds = bandRec?.bondIds || [];
@@ -1166,9 +1247,12 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
         ? 1.0
         : 0.0;
     const takenFlag = !isBlind && isBand && teammateBandIds.has(String(intent.bandId)) ? 1.0 : 0.0;
+    const isItemReward = Boolean(rewardSlot && rewardSlot.kind === 'item');
+    const isItemCard = Boolean(card && card.kind === 'item');
+    const isItemChoice = isItemReward || isItemCard;
     let rewardMerge = 0.0;
     let rewardBondHits = 0.0;
-    if (rewardSlot?.id) {
+    if (rewardSlot?.id && !isItemReward) {
       const rBase = gd.baseIdOf(rewardSlot.id);
       if ((ownedBaseCounts.get(rBase) || 0) === 2) rewardMerge = 1.0;
       const rRec = gd.chess(rewardSlot.id);
@@ -1193,7 +1277,9 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       // the actual roll when stock runs out or an effect mixes tiers.
       Number(mObj[Symbol.for('ash.arena.s01')]
         ? (card?.tier || rewardSlot?.tier || 1)
-        : rewardSlot?.id ? gd.tierOf(rewardSlot.id) : (card?.tier || 1)) / 6.0,
+        : rewardSlot?.id
+          ? (isItemReward ? (gd.item(rewardSlot.id)?.tier || 1) : gd.tierOf(rewardSlot.id))
+          : (isItemCard ? (gd.item(card.id)?.tier || card?.tier || 1) : (card?.tier || 1))) / 6.0,
       Number(card?.killChance ?? 0.5),
       card?.kind === 'bounty' ? 1.0 : 0.0,
       rewardMerge,
@@ -1201,19 +1287,26 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       synergyFlag,
       takenFlag,
       primaryMask[PICK_OPTION_BASE + i],
-      0.0,
+      isItemChoice ? 1.0 : 0.0,
       0.0,
       0.0,
       0.0,
       0.0,
     ]);
-    choiceIds.push(bucket(entityKey));
+    const choiceEncId = isBand
+      ? vocab.band(intent.bandId)
+      : isItemChoice
+        ? vocab.item(rewardSlot?.id || card?.id || entityKey)
+        : t === 'g.reward' && rewardSlot?.id
+          ? vocab.chess(gd.baseIdOf(rewardSlot.id))
+          : vocab.card(entityKey);
+    choiceIds.push(choiceEncId);
     choiceMask.push(1);
   }
 
   const waveObj = full ? mObj.wave || mObj.bossGroupOf?.(ps)?.wave : null;
   const { liveHpMul, liveAtkMul, liveSpdMul, totalSpawns, flyCount, eliteCount, waveTokens, waveMask, waveIds } =
-    encodeWave(gd, roundIndex, own, waveObj, full, bucket);
+    encodeWave(gd, roundIndex, own, waveObj, full, vocab.enemy);
 
   // ---- Global vec (64) & Global IDs (4) ----
   const alivePlayers = !full ? (pub.players || []).filter(p => p.alive) : typeof mObj.alivePlayers === 'function' ? mObj.alivePlayers() : [];
@@ -1228,10 +1321,10 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
   const equipCount = equipSlots.filter(Boolean).length;
 
   const globalIds = [
-    bucket(mObj.stageId),
-    bucket(pub.bossId || mObj.bossId),
-    bucket(own.bandId),
-    bucket(cmdV?.effectId || ''),
+    vocab.stage(mObj.stageId),
+    vocab.boss(pub.bossId || mObj.bossId),
+    vocab.band(own.bandId),
+    vocab.card(cmdV?.effectId || ''),
   ];
   const globalVec = [
     roundIndex / 15.0,
@@ -1360,8 +1453,9 @@ function projectVisible(raw) {
 }
 
 export function projectRecordedVisibility(raw, state, gd, pid) {
+  const vocab = getCatalogVocab(gd);
   const { waveTokens, waveMask, waveIds, flyCount, eliteCount, totalSpawns, liveHpMul, liveAtkMul, liveSpdMul } =
-    encodeWave(gd, Math.max(1, state.round), state.own, null, false, entityIdBucket);
+    encodeWave(gd, Math.max(1, state.round), state.own, null, false, vocab.enemy);
   const waveOffset = F32_COUNT - NUM_WAVES * WAVE_FEAT_DIM;
   for (let i = 0; i < NUM_WAVES; i++) {
     for (let j = 0; j < WAVE_FEAT_DIM; j++) raw.writeFloatLE(waveTokens[i][j], 4 * (waveOffset + i * WAVE_FEAT_DIM + j));
@@ -1377,7 +1471,7 @@ export function projectRecordedVisibility(raw, state, gd, pid) {
   const mates = state.public.players.filter(p => p.playerId !== pid).slice(0, NUM_TEAMMATES);
   for (let i = 0; i < NUM_TEAMMATES; i++) {
     const bonds = [...(mates[i]?.bonds ?? [])].sort((a,b) => b.tier - a.tier || b.count - a.count);
-    raw.writeInt32LE(entityIdBucket(bonds[0]?.bondId), 4 * (F32_COUNT + I32_COUNT - NUM_WAVES - NUM_TEAMMATES + i));
+    raw.writeInt32LE(vocab.bond(bonds[0]?.bondId), 4 * (F32_COUNT + I32_COUNT - NUM_WAVES - NUM_TEAMMATES + i));
   }
   projectVisible(raw);
 }
