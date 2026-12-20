@@ -7,10 +7,31 @@ with zero ``bot.js`` assistance at combat start.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
+
+LAYER_SYMLOG_SCALE = 5.0
+FUNDS_SYMLOG_SCALE = 4.0
+BOND_HITS_SYMLOG_SCALE = 3.0
+
+
+def symlog(x: float) -> float:
+    """SpireNet-style symmetric log transform for unbounded game counters."""
+    v = float(x)
+    if not math.isfinite(v) or v == 0.0:
+        return 0.0
+    return math.copysign(math.log1p(abs(v)), v)
+
+
+def symexp(y: float) -> float:
+    """Exact inverse of symlog."""
+    v = float(y)
+    if not math.isfinite(v) or v == 0.0:
+        return 0.0
+    return math.copysign(math.expm1(abs(v)), v)
 
 from ash_core.surrogate_schema import (
     SURROGATE_BOND_FEAT_DIM,

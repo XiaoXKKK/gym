@@ -4,8 +4,8 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const revision = 'f7d9d3bd52e32737c5d0f30c7f9346290d6df9be';
-const expectedRules = '061be3cf9b986b3fc5e33165e2b7352b76d02ef37743079201b6944617f23407';
+export const revision = '5d44456f264a4d931ffebad17c13a3ecead0e6f5';
+const expectedRules = 'd175dee759cc98e87e77067afa2cb1db1191bb3876a6830fdc36272502ffdae0';
 
 export function identifyProtocol(root) {
   const paths = [];

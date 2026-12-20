@@ -36,6 +36,95 @@ def missing_wire_fields(state: StrongholdState) -> list[str]:
 
 Frame = dict[str, NDArray[Any]]
 _PROFESSIONS = ("", "PIONEER", "WARRIOR", "TANK", "SNIPER", "CASTER", "MEDIC", "SUPPORT", "SPECIAL")
+_FACTION_KEYS = ("FLY", "TIMES", "ELEMENT", "DOT", "INVISIBLE", "REFLECTION", "CRITIC", "REBORN")
+_SELF_BOUND = frozenset(
+    {
+        "enemy_9013_acstmk",
+        "enemy_9013_acstmk_2",
+        "enemy_9021_acduml",
+        "enemy_9021_acduml_2",
+        "enemy_1521_dslily",
+        "enemy_9032_aclionk",
+        "enemy_9033_acdeer",
+        "enemy_9029_acfnc",
+        "enemy_9029_acfnc_2",
+        "enemy_9035_acspider",
+        "enemy_9035_acspider_2",
+        "enemy_2123_dyjsww",
+    }
+)
+_PLUS_STRIKE = frozenset({"enemy_9032_aclionk"})
+
+
+def _trace_line(points: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for (r0, c0), (r1, c1) in zip(points, points[1:]):
+        n = max(1, abs(r1 - r0), abs(c1 - c0))
+        for k in range(n + 1):
+            t = (round(r0 + ((r1 - r0) * k) / n), round(c0 + ((c1 - c0) * k) / n))
+            if not out or out[-1] != t:
+                out.append(t)
+    return out
+
+
+def _gate_start_rc(
+    gate: str,
+    boss_round: bool,
+    boss_side: str | None,
+    start: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    if start is not None:
+        sr, sc = int(start[0]), int(start[1])
+        return (sr, 20 - sc if boss_round and boss_side == "R" and sc < 10 else sc)
+    upper = gate == "upper"
+    if boss_round:
+        return (5 if upper else 2, 10)
+    return (12 if upper else 9, 10)
+
+
+def _board_tile_of(deploy_field: str, r: int, c: int) -> tuple[int, int]:
+    if deploy_field == "normal":
+        return (r, c)
+    return (r + 7, 20 - c if deploy_field == "bossR" else c)
+
+
+def _static_visible_path(
+    gpaths: dict[str, Any], deploy_field: str, gate: str, fly: bool
+) -> list[tuple[int, int]]:
+    upper = gate == "upper"
+    if deploy_field == "normal":
+        start = (12, 10) if upper else (9, 10)
+        end = (9, 2)
+        if fly:
+            return _trace_line([start, end])
+        pts = gpaths.get(f"{start[0]},{start[1]}->{end[0]},{end[1]}")
+        return [(int(p[0]), int(p[1])) for p in pts] if isinstance(pts, list) else _trace_line([start, end])
+    right = deploy_field == "bossR"
+    start = (5, 10) if upper else (2, 10)
+    end = (2, 18) if right else (2, 2)
+    if fly:
+        return _trace_line([start, end])
+    key_primary = f"{start[0]},{start[1]}->{end[0]},{end[1]}"
+    key_alt = f"{start[0]},{start[1]}->1,17" if right else f"{start[0]},{start[1]}->1,3"
+    pts = gpaths.get(key_primary) or gpaths.get(key_alt)
+    return [(int(p[0]), int(p[1])) for p in pts] if isinstance(pts, list) else _trace_line([start, end])
+
+
+def _body_tiles(x: int, y: int, hit_area: dict[str, Any] | None) -> list[tuple[int, int]]:
+    if not isinstance(hit_area, dict):
+        return [(y, x)]
+    w = float(hit_area.get("w") or 0)
+    h = float(hit_area.get("h") or 0)
+    if w <= 0 or h <= 0:
+        return [(y, x)]
+    dx = float(hit_area.get("dx") or 0)
+    dy = float(hit_area.get("dy") or 0)
+    cx, cy = x + dx, y + dy
+    r0 = max(0, math.floor(cy - h / 2 + 0.5 + 1e-9))
+    r1 = min(19, math.ceil(cy + h / 2 - 0.5 - 1e-9))
+    c0 = max(0, math.floor(cx - w / 2 + 0.5 + 1e-9))
+    c1 = min(20, math.ceil(cx + w / 2 - 0.5 - 1e-9))
+    return [(r, c) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
 
 
 @dataclass(frozen=True)
@@ -87,6 +176,17 @@ class LivePosition:
         self.copies = Counter(
             e.canonical_id for u, e in self.units.values() if not u.is_golden and e.canonical_id
         )
+        self.held_chess = Counter()
+        self.held_items = Counter()
+        for u, e in self.units.values():
+            if e.canonical_id:
+                base = e.record.get("baseId") or e.canonical_id
+                self.held_chess[base] += 3 if (u.is_golden or e.record.get("isGolden")) else 1
+            for it_name in u.equipment_ids:
+                it = catalog.resolve(it_name, "equipment")
+                if it.canonical_id:
+                    base = it.record.get("baseId") or it.canonical_id
+                    self.held_items[base] += 2 if it.record.get("isGolden") else 1
         self.shop = {
             s.slot_index: (s, catalog.shop_entity(s))
             for s in state.shop_slots
@@ -96,6 +196,15 @@ class LivePosition:
             catalog.resolve(name, "equipment")
             for name in state.item_inventory[: tac.TACTICAL_NUM_EQUIP]
         ]
+        for it in self.items:
+            if it.canonical_id:
+                base = it.record.get("baseId") or it.canonical_id
+                self.held_items[base] += 2 if it.record.get("isGolden") else 1
+        self.disabled_bonds = {
+            catalog.resolve(b, "bond").canonical_id for b in state.disabled_bonds if b
+        }
+        self.disabled_bonds.discard("")
+        self.boss = catalog.resolve(state.boss_id, "boss")
         self.bond_counts = {
             catalog.resolve(k, "bond").canonical_id: max(0, v)
             for k, v in state.active_bonds.items()
@@ -381,6 +490,36 @@ def _scaled(value: int, divisor: int, cap: float) -> float:
     return min(value, divisor * cap) / divisor
 
 
+def _item_stat_delta(irec: dict[str, Any], base_stats: dict[str, Any]) -> tuple[float, float, float, float]:
+    params = dict(irec.get("params") or {})
+    for bf in irec.get("buffs") or ():
+        if isinstance(bf, dict) and isinstance(bf.get("bb"), dict):
+            for k, v in bf["bb"].items():
+                if isinstance(v, (int, float)) and math.isfinite(v) and k not in params:
+                    params[k] = v
+
+    def pick(*keys: str) -> float:
+        for k in keys:
+            v = params.get(k)
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                return float(v)
+        return 0.0
+
+    raw_atk = pick("atk", "ATK", "atk_scale")
+    raw_hp = pick("max_hp", "maxHp", "MAX_HP")
+    raw_aspd = pick("attack_speed", "attackSpeed", "ASPD")
+    raw_def = pick("def", "DEF")
+    base_atk = float(base_stats.get("atk") or 0.0)
+    base_hp = float(base_stats.get("maxHp") or 0.0)
+    base_def = float(base_stats.get("def") or 0.0)
+    return (
+        base_atk * raw_atk if abs(raw_atk) <= 5.0 else raw_atk,
+        base_hp * raw_hp if abs(raw_hp) <= 5.0 else raw_hp,
+        raw_aspd,
+        base_def * raw_def if abs(raw_def) <= 5.0 else raw_def,
+    )
+
+
 def _combat_stats(rec: dict[str, Any]) -> list[float]:
     stats = rec.get("stats") or {}
     prof = rec.get("profession", "")
@@ -445,7 +584,29 @@ def _units(frame: Frame, pos: LivePosition, tactical: bool) -> None:
             ]
         token[31] = _high_ground(rec)
         hits = sum(pos.bond_counts.get(b, 0) for b in rec.get("bonds", []))
-        token[32] = _scaled(hits, 10, 1)
+        token[32] = tac.symlog(max(0, hits)) / tac.BOND_HITS_SYMLOG_SCALE
+        base_stats = rec.get("stats") or {}
+        item_atk = item_hp = item_aspd = item_def = 0.0
+        for it in items:
+            da, dh, das, dd = _item_stat_delta(it.record, base_stats)
+            item_atk += da
+            item_hp += dh
+            item_aspd += das
+            item_def += dd
+        if tactical:
+            token[34:38] = [
+                tac.symlog(item_atk) / 7.0,
+                tac.symlog(item_hp) / 8.0,
+                tac.symlog(item_aspd) / 4.0,
+                tac.symlog(item_def) / 6.0,
+            ]
+        else:
+            token[33:37] = [
+                tac.symlog(item_atk) / 7.0,
+                tac.symlog(item_hp) / 8.0,
+                tac.symlog(item_aspd) / 4.0,
+                tac.symlog(item_def) / 6.0,
+            ]
         token[38] = any(it.record.get("giveBondId") or it.record.get("canGiveBond") for it in items)
         frame[family + "_ids"][i] = e.vocab_id
         embedded = items[: sur.SURROGATE_MAX_UNIT_ITEMS]
@@ -453,7 +614,7 @@ def _units(frame: Frame, pos: LivePosition, tactical: bool) -> None:
         frame[family + "_mask"][i] = 1
         if tile is not None:
             t = frame["tile_tokens"][tile]
-            stats = rec.get("stats") or {}
+            stats = base_stats
             healer = rec.get("dmgType") == "heal" or rec.get("profession") == "MEDIC"
             t[21:25] = [
                 1,
@@ -462,7 +623,11 @@ def _units(frame: Frame, pos: LivePosition, tactical: bool) -> None:
                 golden,
             ]
             token[39:43] = t[5:9]
-            dps = stats.get("atk", 0) / max(0.2, stats.get("bat") or 1) / 1000
+            dps = (
+                max(0.0, (stats.get("atk", 0) + item_atk) * max(0.2, 1.0 + item_aspd / 100.0))
+                / max(0.2, stats.get("bat") or 1)
+                / 1000
+            )
             for dr, dc in grid:
                 if facing is None and (dr or dc):
                     continue
@@ -478,9 +643,11 @@ def _units(frame: Frame, pos: LivePosition, tactical: bool) -> None:
                     if healer:
                         cover[27] = min(1, cover[27] + 1 / 3)
                     else:
-                        cover[25] = min(5, cover[25] + dps)
+                        cover[25] += dps
                         if rec.get("canHitFly") or rec.get("position") == "RANGED":
-                            cover[26] = min(5, cover[26] + dps)
+                            cover[26] += dps
+    frame["tile_tokens"][:, 25] = np.log1p(np.maximum(0.0, frame["tile_tokens"][:, 25]))
+    frame["tile_tokens"][:, 26] = np.log1p(np.maximum(0.0, frame["tile_tokens"][:, 26]))
 
 
 def _shared(frame: Frame, pos: LivePosition, tactical: bool) -> None:
@@ -508,26 +675,31 @@ def _shared(frame: Frame, pos: LivePosition, tactical: bool) -> None:
             ]
             frame["tile_ids"][i] = hash_entity_id(key)
     _units(frame, pos, tactical)
+    active_layers = 0
     for i, e in enumerate(pos.catalog.bonds[: sur.SURROGATE_NUM_BONDS]):
         k = e.canonical_id
         count, layers = pos.bond_counts.get(k, 0), pos.layers.get(k, 0)
         thresholds = pos.catalog.ir.bonds[k].thresholds
         tier = sum(count >= v for v in thresholds)
         threshold = next((v for v in thresholds if v > count), 0)
-        frame["bond_tokens"][i, :13] = [
+        layers_symlog = tac.symlog(max(0, layers)) / tac.LAYER_SYMLOG_SCALE
+        if tier > 0:
+            active_layers += max(0, layers)
+        frame["bond_tokens"][i, :14] = [
             1,
             _scaled(count, 10, 1),
             tier / 4,
-            _scaled(layers, 60, 2),
+            layers_symlog,
             threshold / 10,
             max(0, threshold - count) / 10,
             count >= thresholds[-1],
-            0,
+            k in pos.disabled_bonds,
             bool(e.record.get("isCore")),
             bool(e.record.get("isFaction")),
             tier > 0,
             count > 0,
             min(1, len(thresholds) / 4),
+            layers_symlog if tier > 0 else 0.0,
         ]
         frame["bond_ids"][i], frame["bond_mask"][i] = e.vocab_id, 1
 
@@ -537,48 +709,203 @@ def _shared(frame: Frame, pos: LivePosition, tactical: bool) -> None:
         mode = pos.catalog.modes.get(f"mode_single_{s.regulation_level}", {})
     scale = mode.get("enemyScale", {}).get(str(s.round_index), {})
     hp_mul, atk_mul, speed = scale.get("hp", 1), scale.get("atk", 1), scale.get("speed", 1)
-    enemies = Counter(pos.catalog.resolve(k, "enemy") for k in s.enemy_wave_hint if k)
 
-    def priority(entry: tuple[LiveEntity, int]) -> tuple[bool, float]:
-        enemy, n = entry
-        return enemy.record.get("rank") == "BOSS", (enemy.record.get("stats") or {}).get(
-            "maxHp", 0
-        ) * n
+    deploy_field = (
+        ("bossR" if s.boss_side == "R" else "bossL")
+        if pos.boss_round and s.boss_side in ("L", "R")
+        else ("normal" if not pos.boss_round else None)
+    )
+    previews: list[dict[str, Any]] = []
+    if s.enemy_previews:
+        for pv in s.enemy_previews:
+            previews.append(
+                {
+                    "enemy": pos.catalog.resolve(pv.enemy_key, "enemy"),
+                    "count": max(1, int(pv.count)),
+                    "gate": pv.gate,
+                    "fly": pv.fly,
+                    "elite": pv.elite,
+                    "boss": pv.boss,
+                    "start": pv.start,
+                }
+            )
+    else:
+        for enemy_key in s.enemy_wave_hint:
+            if enemy_key:
+                previews.append(
+                    {
+                        "enemy": pos.catalog.resolve(enemy_key, "enemy"),
+                        "count": 1,
+                        "gate": "lower",
+                        "fly": None,
+                        "elite": None,
+                        "boss": None,
+                        "start": None,
+                    }
+                )
 
-    fly = elite = boss = 0
-    for i, (enemy, n) in enumerate(sorted(enemies.items(), key=priority, reverse=True)):
+    grouped: dict[tuple[LiveEntity, str], dict[str, Any]] = {}
+    fly = elite = boss = n_wave = 0
+    for pv in previews:
+        enemy: LiveEntity = pv["enemy"]
         rec = enemy.record
         stats = rec.get("stats") or {}
-        flying, rank = bool(rec.get("isFlyEnemy")), rec.get("rank")
-        fly += n * flying
-        elite += n * (rank == "ELITE")
-        boss += n * (rank == "BOSS")
-        if i < sur.SURROGATE_NUM_WAVES:
-            frame["wave_mask"][i], frame["wave_ids"][i] = 1, enemy.vocab_id
-            frame["wave_tokens"][i, :12] = [
-                1,
-                min(2, n / 20),
-                math.log1p(stats.get("maxHp", 0) * hp_mul) / 14,
-                min(3, stats.get("atk", 0) * atk_mul / 3000),
-                min(2, stats.get("def", 0) / 2000),
-                min(1, stats.get("res", 0) / 100),
-                min(2, stats.get("moveSpeed", 0) * speed / 2),
-                flying,
-                rank == "ELITE",
-                rank == "BOSS",
-                0,
-                min(1, stats.get("lpr", 0) / 10),
+        cnt = pv["count"]
+        rank = rec.get("rank")
+        is_fly = bool(pv["fly"] if pv["fly"] is not None else (rec.get("isFlyEnemy") or stats.get("motion") == "FLY"))
+        is_boss = bool(pv["boss"] if pv["boss"] is not None else (rank == "BOSS"))
+        is_elite = bool(pv["elite"] if pv["elite"] is not None else (rank == "ELITE" or is_boss))
+        n_wave += cnt
+        fly += cnt * is_fly
+        elite += cnt * is_elite
+        boss += cnt * is_boss
+        gate = "upper" if pv["gate"] == "upper" else "lower"
+        key = (enemy, gate)
+        g_entry = grouped.get(key)
+        if g_entry is None:
+            gr, gc = _gate_start_rc(gate, pos.boss_round, s.boss_side, pv["start"] if is_boss else None)
+            g_entry = {
+                "enemy": enemy,
+                "count": 0,
+                "hp": float(stats.get("maxHp", 1000)) * hp_mul,
+                "atk": float(stats.get("atk", 200)) * atk_mul,
+                "def": float(stats.get("def", 0)),
+                "res": float(stats.get("res", 0)),
+                "spd": float(stats.get("moveSpeed", 1.0)) * speed,
+                "fly": is_fly,
+                "elite": is_elite,
+                "boss": is_boss,
+                "lpr": float(stats.get("lpr", 0)),
+                "gate_r": gr,
+                "gate_c": gc,
+            }
+            grouped[key] = g_entry
+        g_entry["count"] += cnt
+
+    sorted_groups = sorted(
+        grouped.values(),
+        key=lambda g_item: (g_item["boss"], g_item["hp"] * g_item["count"]),
+        reverse=True,
+    )
+    for i, g_item in enumerate(sorted_groups[: sur.SURROGATE_NUM_WAVES]):
+        frame["wave_mask"][i], frame["wave_ids"][i] = 1, g_item["enemy"].vocab_id
+        frame["wave_tokens"][i, :16] = [
+            1,
+            min(2, g_item["count"] / 20),
+            min(5, math.log1p(max(0.0, g_item["hp"])) / 14),
+            min(3, g_item["atk"] / 3000),
+            min(2, g_item["def"] / 2000),
+            min(1, g_item["res"] / 100),
+            min(2, g_item["spd"] / 2),
+            g_item["fly"],
+            g_item["elite"],
+            g_item["boss"],
+            0,
+            min(1, g_item["lpr"] / 10),
+            0,
+            0,
+            min(1.5, g_item["gate_r"] / 15),
+            min(1.5, g_item["gate_c"] / 20),
+        ]
+
+    # Plan-A static routes & boss zones (strictly public stage + previews + boss ID).
+    if deploy_field is not None and pos.stage.record:
+        gpaths = pos.stage.record.get("groundPathsWithDevices") or pos.stage.record.get("groundPaths") or {}
+        tiles = frame["tile_tokens"]
+        prog_sum = np.zeros(tac.TACTICAL_NUM_TILES, dtype=np.float32)
+        prog_cnt = np.zeros(tac.TACTICAL_NUM_TILES, dtype=np.float32)
+
+        def push_route(pts: list[tuple[int, int]], is_air: bool, weight: float) -> None:
+            own_pts = [
+                (r, c)
+                for pr, pc in pts
+                for r, c in (_board_tile_of(deploy_field, pr, pc),)
+                if 9 <= r <= 12 and 0 <= c <= 10
             ]
+            if len(own_pts) > 1:
+                own_pts.pop()
+            if not own_pts:
+                return
+            denom = max(1, len(own_pts) - 1)
+            for idx_pt, (r, c) in enumerate(own_pts):
+                if c < 2 or c > 10:
+                    continue
+                ti = (r - 9) * 9 + (c - 2)
+                if is_air:
+                    tiles[ti, 15] = 1.0
+                    tiles[ti, 17] = min(5.0, tiles[ti, 17] + weight)
+                else:
+                    tiles[ti, 14] = 1.0
+                    tiles[ti, 16] = min(5.0, tiles[ti, 16] + weight)
+                prog_sum[ti] += idx_pt / denom
+                prog_cnt[ti] += 1.0
+
+        lane_mass: dict[tuple[str, bool], float] = {}
+        boss_pv: dict[str, Any] | None = None
+        for pv in previews:
+            enemy = pv["enemy"]
+            rec = enemy.record
+            stats = rec.get("stats") or {}
+            is_boss = bool(pv["boss"] if pv["boss"] is not None else rec.get("rank") == "BOSS")
+            if is_boss and boss_pv is None:
+                boss_pv = pv
+            if is_boss and enemy.canonical_id in _SELF_BOUND:
+                continue
+            gate = "upper" if pv["gate"] == "upper" else "lower"
+            is_fly = bool(pv["fly"] if pv["fly"] is not None else (rec.get("isFlyEnemy") or stats.get("motion") == "FLY"))
+            hp = 40000.0 if is_boss else float(stats.get("maxHp", 1000)) * hp_mul
+            n_eff = 10 if is_boss else pv["count"]
+            lane_mass[(gate, is_fly)] = lane_mass.get((gate, is_fly), 0.0) + n_eff * hp
+
+        has_ground = False
+        for (gate, is_air), mass in lane_mass.items():
+            if not is_air:
+                has_ground = True
+            push_route(_static_visible_path(gpaths, deploy_field, gate, is_air), is_air, min(5.0, mass / 50000.0))
+        if not has_ground and deploy_field == "normal":
+            fw = min(5.0, (3 * 3000) / 50000.0)
+            push_route(_static_visible_path(gpaths, "normal", "lower", False), False, fw)
+            push_route(_static_visible_path(gpaths, "normal", "upper", False), False, fw)
+        nonzero_prog = prog_cnt > 0
+        tiles[nonzero_prog, 18] = prog_sum[nonzero_prog] / prog_cnt[nonzero_prog]
+
+        if pos.boss_round:
+            boss_key = (
+                boss_pv["enemy"].canonical_id
+                if boss_pv is not None and boss_pv["enemy"].canonical_id
+                else pos.boss.record.get("enemyKey", "")
+            )
+            boss_ent = pos.catalog.resolve(boss_key, "enemy") if boss_key else None
+            if boss_key in _SELF_BOUND and boss_ent is not None and boss_ent.canonical_id:
+                start = _gate_start_rc("lower", True, s.boss_side, boss_pv["start"] if boss_pv else (3, 10))
+                for br, bc in _body_tiles(start[1], start[0], boss_ent.record.get("hitArea")):
+                    r, c = _board_tile_of(deploy_field, br, bc)
+                    if 9 <= r <= 12 and 2 <= c <= 10:
+                        tiles[(r - 9) * 9 + (c - 2), 19] = 1.0
+                if boss_key in _PLUS_STRIKE:
+                    strike = float((boss_ent.record.get("stats") or {}).get("rangeRadius") or 0)
+                    if strike > 0:
+                        lr, lc = _board_tile_of(deploy_field, start[0], start[1])
+                        for r in range(9, 13):
+                            for c in range(2, 11):
+                                if (r - lr) ** 2 + (c - lc) ** 2 <= strike ** 2 + 1e-9:
+                                    tiles[(r - 9) * 9 + (c - 2), 20] = 1.0
+
+        if tactical:
+            for i, (u, _) in pos.units.items():
+                if i >= tac.TACTICAL_NUM_BENCH and u.tile is not None:
+                    frame["unit_tokens"][i, 43] = tiles[u.tile, 14]
+
     g = frame["global_vec"]
     g[:4] = [_scaled(s.round_index, 15, 100), pos.boss_round, s.is_ultimate, s.is_alliance]
-    frame["global_ids"][:3] = [pos.stage.vocab_id, 0, pos.band.vocab_id]
+    frame["global_ids"][:3] = [pos.stage.vocab_id, pos.boss.vocab_id, pos.band.vocab_id]
     alive = min(1, (int(s.hp > 0) + sum(not tm.is_eliminated for tm in s.teammates)) / 4)
     hp = _scaled(s.hp, 45, 2)
     team_hp = _scaled(s.team_hp_total, 180, 2)
     layers = sum(pos.layers.values())
     scaling = [min(3, hp_mul / 5), min(3, atk_mul / 3), min(2, speed / 1.5)]
-    n_wave = enemies.total()
     wave = [min(2, n_wave / 40), fly / max(1, n_wave), elite / max(1, n_wave)]
+    factions = {f.upper() for f in s.factions}
     tiles = frame["tile_tokens"]
     devices = {d.get("role") for d in pos.devices.values()}
     hazards = [
@@ -599,7 +926,7 @@ def _shared(frame: Frame, pos: LivePosition, tactical: bool) -> None:
         )
         g[8] = alive
         g[10:15] = [
-            _scaled(s.gold, 50, 2),
+            tac.symlog(max(0, s.gold)) / tac.FUNDS_SYMLOG_SCALE,
             s.shop_level / 6,
             _scaled(s.upgrade_cost, 15, 2),
             0.2,
@@ -616,9 +943,15 @@ def _shared(frame: Frame, pos: LivePosition, tactical: bool) -> None:
             *scaling,
         ]
         bonds = frame["bond_tokens"]
-        g[32:35] = [min(1, sum(bonds[:, 10]) / 10), bonds[:, 2].max(), _scaled(layers, 100, 2)]
+        g[32:35] = [
+            min(1, sum(bonds[:, 10]) / 10),
+            bonds[:, 2].max(),
+            tac.symlog(max(0, layers)) / tac.LAYER_SYMLOG_SCALE,
+        ]
+        g[36:44] = [float(fk in factions) for fk in _FACTION_KEYS]
         g[44:47] = wave
         g[47:54] = hazards
+        g[54] = tac.symlog(max(0, active_layers)) / tac.LAYER_SYMLOG_SCALE
     else:
         frame["global_ids"][3] = hash_entity_id(f"r{s.round_index}")
         limit = mode.get("rounds", {}).get(str(s.round_index), {}).get("combatTimeLimit", 120)
@@ -629,7 +962,7 @@ def _shared(frame: Frame, pos: LivePosition, tactical: bool) -> None:
             s.shop_level / 6,
             _scaled(s.deployed, 8, 1.5),
             _scaled(s.deploy_limit, 8, 1.5),
-            _scaled(layers, 100, 3),
+            tac.symlog(max(0, layers)) / tac.LAYER_SYMLOG_SCALE,
             *scaling,
             min(2, limit / 120),
             *wave,
@@ -683,11 +1016,12 @@ def encode_tactical(
         if i == tac.TACTICAL_NUM_SHOP:
             if s.phase == "prep" and not s.has_popup:
                 frame["choice_ids"][-1], frame["choice_mask"][-1] = entity.vocab_id, 1
-                frame["choice_tokens"][-1, [0, 10, 11, 18]] = [
+                frame["choice_tokens"][-1, [0, 10, 11, 18, 19]] = [
                     1,
                     slot.cost / 10,
                     (entity.tier or 1) / 6,
                     tac.TACTICAL_EXTRA_SHOP in moves,
+                    1.0,
                 ]
             continue
         equip = slot.is_equipment or entity.kind == "equipment"
@@ -708,11 +1042,30 @@ def encode_tactical(
         token[18:21] = [
             min(1, copies / 3),
             copies == 2,
-            _scaled(sum(pos.bond_counts.get(b, 0) for b in bonds), 10, 1),
+            tac.symlog(max(0, sum(pos.bond_counts.get(b, 0) for b in bonds))) / tac.BOND_HITS_SYMLOG_SCALE,
         ]
-        token[22], token[24], token[26] = (
+        econ = pos.catalog.economy
+        base_id = entity.record.get("baseId") or entity.canonical_id
+        if base_id in s.pool_remaining:
+            pool_left = max(0, int(s.pool_remaining[base_id]))
+        elif not equip and base_id:
+            tier_k = str(entity.tier or 1)
+            ov = (econ.get("poolCopiesOverrides") or {}).get(base_id)
+            cap = int(ov if ov is not None else (econ.get("poolCopies") or {}).get(tier_k, 10))
+            if s.is_alliance:
+                cap *= int(econ.get("coopPoolMultiplier") or 2)
+            pool_left = max(0, cap - pos.held_chess.get(base_id, 0))
+        elif equip and base_id:
+            tier_k = str(entity.tier or 1)
+            ov = (econ.get("itemPoolCopiesOverrides") or {}).get(base_id)
+            raw_cap = ov if ov is not None else (econ.get("itemPoolCopies") or {}).get(tier_k)
+            pool_left = max(0, int(raw_cap) - pos.held_items.get(base_id, 0)) if raw_cap is not None else 0
+        else:
+            pool_left = 0
+        token[22], token[23], token[24], token[26] = (
             len(bonds) / 4,
-            bool(entity.record.get("giveBondId")),
+            min(1.0, pool_left / 12.0),
+            bool(entity.record.get("giveBondId") or entity.record.get("canGiveBond")),
             i in moves,
         )
         frame["shop_mask"][i], frame["shop_ids"][i] = 1, entity.vocab_id
@@ -732,6 +1085,8 @@ def encode_tactical(
             s.phase == "adaptation_draft",
             s.phase == "round_result",
         ]
+        if s.phase == "strategy_select":
+            token[9] = any(b in pos.disabled_bonds for b in entity.record.get("bondIds") or ())
         token[11:13] = [(entity.tier or 1) / 6, 0.5]
         token[18] = tac.TACTICAL_PICK_OPTION_BASE + i in moves
     for i, tm in enumerate(s.teammates[: tac.TACTICAL_NUM_TEAMMATES]):

@@ -33,7 +33,7 @@ def _assert_bond_columns(raw: np.ndarray, spec: dict[str, Any], pid: str) -> Non
         expected[2 + h % 2046] = [
             min(1, state["count"] / 10),
             min(1, state["tier"] / 4),
-            min(2, state["layers"] / 60),
+            tac.symlog(max(0, state["layers"])) / tac.LAYER_SYMLOG_SCALE,
         ]
     ids = batch["bond_ids"][0].tolist()
     assert len(expected) == len(ids) == len(bonds)

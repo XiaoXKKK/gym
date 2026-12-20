@@ -67,6 +67,16 @@ class Teammate(_WireModel):
     is_eliminated: bool = False
 
 
+class EnemyPreview(_WireModel):
+    enemy_key: str
+    count: int = Field(default=1, ge=1)
+    gate: Literal["upper", "lower"] = "lower"
+    fly: bool | None = None
+    elite: bool | None = None
+    boss: bool | None = None
+    start: tuple[int, int] | None = None
+
+
 class StrongholdState(_WireModel):
     round_index: int = Field(ge=1)
     regulation_level: int = Field(default=0, ge=0, le=20)
@@ -94,9 +104,14 @@ class StrongholdState(_WireModel):
     teammates: list[Teammate] = Field(default_factory=list)
     band_id: str | None = None
     stage_id: str | None = None
+    boss_id: str | None = None
+    disabled_bonds: list[str] = Field(default_factory=list)
+    factions: list[str] = Field(default_factory=list)
     deploy_count: Nonnegative = 0
     overflow_stash_count: Nonnegative = 0
     enemy_wave_hint: list[str] = Field(default_factory=list)
+    enemy_previews: list[EnemyPreview] = Field(default_factory=list)
+    pool_remaining: dict[str, int] = Field(default_factory=dict)
     active_bond_layers: dict[str, int] = Field(default_factory=dict)
     has_popup: bool = False
     shop_expanded: bool | None = None
@@ -178,6 +193,7 @@ class LiveNameCatalog:
         self.ir = load_stronghold_protocol_dir(directory)
         config = _table(directory / "config.json")
         self.modes = config["modes"]
+        self.economy = config.get("economy") or {}
         self.lp_cap = max(1, int(config["lpCapPerRound"]))
         self._aliases: dict[tuple[str, str], LiveEntity] = {}
         en_file = next(
@@ -211,6 +227,7 @@ class LiveNameCatalog:
             ("bands", "band"),
             ("enemies", "enemy"),
             ("stages", "stage"),
+            ("bosses", "boss"),
             ("choices", "choice"),
         ):
             rows = _table(directory / (table + ".json"))
@@ -272,7 +289,7 @@ class LiveNameCatalog:
                     self._aliases.setdefault(("", norm), ent)
         # Preserve historical OCR names without letting a reused chess ID shadow its live owner.
         previous = directory.with_name(_PREVIOUS_VERSION.name)
-        if directory.name == _VERSION.name and previous.is_dir():
+        if directory.name == _VERSION.name and (previous / "chess.json").is_file():
             for key, rec in _table(previous / "chess.json").items():
                 if rec.get("isGolden") or rec.get("isDiy") or not rec.get("charId"):
                     continue

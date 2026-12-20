@@ -85,7 +85,7 @@ const PROF_INDEX = {
   SPECIAL: 8,
 };
 
-const FACTION_KEYS = ['kazimierz', 'victoria', 'ursus', 'yan', 'laterano', 'sargon', 'kjerag', 'aegir'];
+const FACTION_KEYS = ['FLY', 'TIMES', 'ELEMENT', 'DOT', 'INVISIBLE', 'REFLECTION', 'CRITIC', 'REBORN'];
 
 function entityIdBucket(rawId) {
   if (!rawId) return 0;
@@ -235,6 +235,49 @@ function battleBondMap(bonds) {
   return new Map(Object.entries(bonds || {}));
 }
 
+const LAYER_SYMLOG_SCALE = 5.0;
+const BOND_HITS_SYMLOG_SCALE = 3.0;
+
+function symlog(x) {
+  const v = Number(x);
+  if (!Number.isFinite(v) || v === 0) return 0.0;
+  return Math.sign(v) * Math.log1p(Math.abs(v));
+}
+
+function extractItemStatDelta(irec, baseStats) {
+  const p = { ...(irec?.params || {}) };
+  for (const bf of irec?.buffs || []) {
+    const bb = bf?.bb;
+    if (bb && typeof bb === 'object') {
+      for (const [k, v] of Object.entries(bb)) {
+        if (typeof v === 'number' && Number.isFinite(v) && !(k in p)) p[k] = v;
+      }
+    }
+  }
+  const pick = (...keys) => {
+    for (const k of keys) {
+      const v = p[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return 0;
+  };
+  const rawAtk = pick('atk', 'ATK', 'atk_scale');
+  const rawHp = pick('max_hp', 'maxHp', 'MAX_HP');
+  const rawAspd = pick('attack_speed', 'attackSpeed', 'ASPD');
+  const rawDef = pick('def', 'DEF');
+  const rawRes = pick('magic_resistance', 'res', 'RES');
+  const baseAtk = Number(baseStats?.atk || 0);
+  const baseHp = Number(baseStats?.maxHp || 0);
+  const baseDef = Number(baseStats?.def || 0);
+  return {
+    atk: Math.abs(rawAtk) <= 5 ? baseAtk * rawAtk : rawAtk,
+    hp: Math.abs(rawHp) <= 5 ? baseHp * rawHp : rawHp,
+    aspd: rawAspd,
+    def: Math.abs(rawDef) <= 5 ? baseDef * rawDef : rawDef,
+    res: Math.abs(rawRes) <= 2 ? rawRes * 100 : rawRes,
+  };
+}
+
 function normalizedBond(cur, def) {
   const cnt = Number(cur.count || 0);
   const tier = Number(cur.tier || 0);
@@ -246,7 +289,7 @@ function normalizedBond(cur, def) {
   return [
     Math.min(1.0, cnt / 10.0),
     Math.min(1.0, tier / 4.0),
-    Math.min(2.0, layers / 60.0),
+    symlog(Math.max(0, layers)) / LAYER_SYMLOG_SCALE,
     nextThresh / 10.0,
     gap / 10.0,
     maxReached,
@@ -263,13 +306,13 @@ function deployedUnits(playerInput) {
 
 function unitBondHits(rec, bonds) {
   const hits = (rec?.bonds || []).reduce((sum, id) => sum + Number(bonds.get(id)?.count || 0), 0);
-  return Math.min(1.0, hits / 10.0);
+  return symlog(Math.max(0, hits)) / BOND_HITS_SYMLOG_SCALE;
 }
 
 function bondLayerFeature(bonds) {
   let total = 0;
-  for (const state of bonds.values()) total += Number(state.layers || 0);
-  return Math.min(3.0, total / 100.0);
+  for (const state of bonds.values()) total += Math.max(0, Number(state.layers || 0));
+  return symlog(total) / LAYER_SYMLOG_SCALE;
 }
 
 // The prediction is an aggregate. Share it evenly among active, stackable bonds,
@@ -493,8 +536,10 @@ export function encodeSurrogateBattle(matchObj, ps, battleOpts, playerInput) {
   // Bonds map for unit bond_hits & bond_tokens
   const ownedBondMap = battleBondMap(playerInput?.bonds);
   const disabledSet = new Set([
-    ...(matchObj.disabledBonds?.drawn || []),
-    ...(matchObj.disabledBonds?.staticOff || []),
+    ...(Array.isArray(matchObj.disabledBonds) ? matchObj.disabledBonds : []),
+    ...(Array.isArray(matchObj.disabledBonds?.drawn) ? matchObj.disabledBonds.drawn : []),
+    ...(Array.isArray(matchObj.disabledBonds?.staticOff) ? matchObj.disabledBonds.staticOff : []),
+    ...(Array.isArray(matchObj.staticInactiveBonds) ? matchObj.staticInactiveBonds : []),
   ]);
 
   // Process deployed units (up to 12: chess first, then tokens) & compute live ally tile coverage
@@ -550,16 +595,16 @@ export function encodeSurrogateBattle(matchObj, ps, battleOpts, playerInput) {
       const itId = typeof itemIdsRaw[k] === 'string' ? itemIdsRaw[k] : itemIdsRaw[k]?.id || '';
       if (k < SURROGATE_MAX_UNIT_ITEMS) hashedItems[k] = entityIdBucket(itId);
       const irec = gd.item(itId);
-      const ibb = irec?.stats || irec?.bb || {};
-      itemAtk += Number(ibb.atk || ibb.ATK || 0);
-      itemHp += Number(ibb.maxHp || ibb.max_hp || ibb.MAX_HP || 0);
-      itemAspd += Number(ibb.attackSpeed || ibb.attack_speed || ibb.ASPD || 0);
-      itemDef += Number(ibb.def || ibb.DEF || 0);
-      itemRes += Number(ibb.res || ibb.magicResistance || ibb.RES || 0);
+      const delta = extractItemStatDelta(irec, stats);
+      itemAtk += delta.atk;
+      itemHp += delta.hp;
+      itemAspd += delta.aspd;
+      itemDef += delta.def;
+      itemRes += delta.res;
       if (irec?.giveBondId || irec?.canGiveBond) itemGrantBond = 1.0;
     }
 
-    const atkVal = Number(stats.atk || 0) + itemAtk;
+    const atkVal = Math.max(0, (Number(stats.atk || 0) + itemAtk) * Math.max(0.2, 1.0 + itemAspd / 100.0));
     const batVal = Math.max(0.2, Number(stats.bat || 1.0));
     const approxDps = atkVal / batVal / 1000.0;
 
@@ -618,10 +663,10 @@ export function encodeSurrogateBattle(matchObj, ps, battleOpts, playerInput) {
       rs.selfOnly,
       canHighGroundRec(rec) ? 1.0 : 0.0,
       unitBondHits(rec, ownedBondMap),
-      Math.min(2.0, itemAtk / 1000.0),
-      Math.min(2.0, itemHp / 5000.0),
-      Math.min(2.0, itemAspd / 100.0),
-      Math.min(2.0, itemDef / 500.0),
+      symlog(itemAtk) / 7.0,
+      symlog(itemHp) / 8.0,
+      symlog(itemAspd) / 4.0,
+      symlog(itemDef) / 6.0,
       Math.min(1.0, itemRes / 100.0),
       itemGrantBond,
       tm ? tm.isInf : 0.0,
@@ -667,8 +712,8 @@ export function encodeSurrogateBattle(matchObj, ps, battleOpts, playerInput) {
       occBlocker[ti] ? 1.0 : 0.0,
       occHealer[ti] ? 1.0 : 0.0,
       occGolden[ti] ? 1.0 : 0.0,
-      Math.min(5.0, allyDpsCover[ti]),
-      Math.min(5.0, allyAirCover[ti]),
+      symlog(Math.max(0, allyDpsCover[ti])),
+      symlog(Math.max(0, allyAirCover[ti])),
       Math.min(1.0, allyHealCover[ti] / 3.0),
     ]);
     tileIds.push(entityIdBucket(tm.tKey));
@@ -690,16 +735,17 @@ export function encodeSurrogateBattle(matchObj, ps, battleOpts, playerInput) {
     const def = gd.bond(bId) || {};
     const cur = ownedBondMap.get(bId) || {};
     const thresholds = Array.isArray(def.thresholds) ? def.thresholds : [];
+    const nb = normalizedBond(cur, def);
     bondTokens.push([
       1.0,
-      ...normalizedBond(cur, def),
+      ...nb,
       disabledSet.has(bId) ? 1.0 : 0.0,
       def.isCore ? 1.0 : 0.0,
       def.isFaction ? 1.0 : 0.0,
       cur.tier > 0 ? 1.0 : 0.0,
       cur.count > 0 ? 1.0 : 0.0,
       Math.min(1.0, thresholds.length / 4.0),
-      0.0,
+      cur.tier > 0 ? nb[2] : 0.0,
       0.0,
       0.0,
       0.0,

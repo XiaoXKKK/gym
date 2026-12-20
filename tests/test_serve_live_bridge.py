@@ -207,13 +207,15 @@ def test_feature_layouts(engine: LiveBridgeEngine) -> None:
     mask = {"equip_item": True, "buy_slot": True}
     t = encode_tactical(pos, pos.legal_moves(mask), engine.device)
     b = encode_surrogate(pos, engine.device)
-    assert t["global_vec"][0, 10].item() == pytest.approx(4 / 50)
+    assert t["global_vec"][0, 10].item() == pytest.approx(tac.symlog(4) / tac.FUNDS_SYMLOG_SCALE)
     assert b["global_vec"][0, 6].item() == pytest.approx(24 / 45)
     for obs in (t, b):
         assert obs["global_ids"][0, 2].item() == 767
         assert obs["tile_tokens"][0, 34, [0, 1, 21]].tolist() == [1, 7 / 8, 1]
         assert obs["bond_ids"][0, 7].item() == 65
-        assert obs["bond_tokens"][0, 7, [1, 2, 3]].tolist() == pytest.approx([0.3, 0.25, 0.15])
+        assert obs["bond_tokens"][0, 7, [1, 2, 3]].tolist() == pytest.approx(
+            [0.3, 0.25, tac.symlog(9) / tac.LAYER_SYMLOG_SCALE]
+        )
         assert obs["wave_tokens"][0, 0, 1].item() == pytest.approx(0.1)
         assert obs["wave_mask"].sum().item() == 1
     assert b["global_ids"][0, 3].item() == hash_entity_id("r1")

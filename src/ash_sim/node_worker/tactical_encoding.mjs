@@ -9,11 +9,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = new URL(import.meta.url).searchParams.get('protocol') ||
   fileURLToPath(new URL('../../../third_party/stronghold-protocol/', import.meta.url));
 const modUrl = (rel) => pathToFileURL(path.join(root, rel)).href;
-const { FIELD, fieldTile, tileKey, parseKey, pieceDir } = await import(modUrl('server/match/board.js'));
+const { FIELD, fieldTile, boardTileOf, tileKey, parseKey, pieceDir } = await import(modUrl('server/match/board.js'));
 const { fieldModel } = await import(modUrl('server/match/bot.js'));
 const { aiDigest } = await import(modUrl('server/match/aiDigest.js'));
 const { commandView } = await import(modUrl('server/match/bandCommands.js'));
 const { dirVec, rotateOffset, normDir } = await import(modUrl('server/sim/dir.js'));
+const { COLS: SIM_COLS } = await import(modUrl('server/sim/constants.js'));
+const { bodyKeys, normHitArea } = await import(modUrl('server/sim/body.js'));
+const { SELF_BOUND, PLUS_STRIKE, REGULATION_SELF_BOUND } = await import(modUrl('server/sim/content/bosses.js'));
+const { HOVER_KEYS } = await import(modUrl('server/sim/content/enemies.js'));
 const { meleeOnHighGround } = await import(modUrl('shared/highGround.js'));
 const { attackRangeGrid, loadoutRecord } = await import(modUrl('shared/loadoutRecord.js'));
 
@@ -62,6 +66,49 @@ const DIRS = ['RIGHT', 'UP', 'DOWN', 'LEFT'];
 const DIR_TO_IDX = { RIGHT: 0, UP: 1, DOWN: 2, LEFT: 3 };
 const STEP_FEATURE_SCALE = 28;
 const MAX_MOVES_PER_UNIT_PER_ROUND = 2;
+const LAYER_SYMLOG_SCALE = 5.0;
+const FUNDS_SYMLOG_SCALE = 4.0;
+const BOND_HITS_SYMLOG_SCALE = 3.0;
+
+function symlog(x) {
+  const v = Number(x);
+  if (!Number.isFinite(v) || v === 0) return 0.0;
+  return Math.sign(v) * Math.log1p(Math.abs(v));
+}
+
+function extractItemStatDelta(irec, baseStats) {
+  const p = { ...(irec?.params || {}) };
+  for (const bf of irec?.buffs || []) {
+    const bb = bf?.bb;
+    if (bb && typeof bb === 'object') {
+      for (const [k, v] of Object.entries(bb)) {
+        if (typeof v === 'number' && Number.isFinite(v) && !(k in p)) p[k] = v;
+      }
+    }
+  }
+  const pick = (...keys) => {
+    for (const k of keys) {
+      const v = p[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return 0;
+  };
+  const rawAtk = pick('atk', 'ATK', 'atk_scale');
+  const rawHp = pick('max_hp', 'maxHp', 'MAX_HP');
+  const rawAspd = pick('attack_speed', 'attackSpeed', 'ASPD');
+  const rawDef = pick('def', 'DEF');
+  const rawRes = pick('magic_resistance', 'res', 'RES');
+  const baseAtk = Number(baseStats?.atk || 0);
+  const baseHp = Number(baseStats?.maxHp || 0);
+  const baseDef = Number(baseStats?.def || 0);
+  return {
+    atk: Math.abs(rawAtk) <= 5 ? baseAtk * rawAtk : rawAtk,
+    hp: Math.abs(rawHp) <= 5 ? baseHp * rawHp : rawHp,
+    aspd: rawAspd,
+    def: Math.abs(rawDef) <= 5 ? baseDef * rawDef : rawDef,
+    res: Math.abs(rawRes) <= 2 ? rawRes * 100 : rawRes,
+  };
+}
 
 const F32_COUNT =
   GLOBAL_DIM +
@@ -104,7 +151,66 @@ const PROF_INDEX = {
   SUPPORT: 7,
   SPECIAL: 8,
 };
-const FACTION_KEYS = ['kazimierz', 'victoria', 'ursus', 'yan', 'laterano', 'sargon', 'kjerag', 'aegir'];
+const FACTION_KEYS = ['FLY', 'TIMES', 'ELEMENT', 'DOT', 'INVISIBLE', 'REFLECTION', 'CRITIC', 'REBORN'];
+const SELF_BOUND_SET = new Set([...SELF_BOUND, ...Object.keys(REGULATION_SELF_BOUND)]);
+const PLUS_STRIKE_SET = new Set(PLUS_STRIKE);
+const HOVER_SET = new Set(HOVER_KEYS);
+
+function traceLine(points) {
+  const out = [];
+  for (let i = 0; i + 1 < points.length; i++) {
+    const [r0, c0] = points[i];
+    const [r1, c1] = points[i + 1];
+    const n = Math.max(1, Math.abs(r1 - r0), Math.abs(c1 - c0));
+    for (let k = 0; k <= n; k++) {
+      const t = [Math.round(r0 + ((r1 - r0) * k) / n), Math.round(c0 + ((c1 - c0) * k) / n)];
+      const last = out[out.length - 1];
+      if (!last || last[0] !== t[0] || last[1] !== t[1]) out.push(t);
+    }
+  }
+  return out;
+}
+
+function gateStartRC(gate, isBossRound, bossSide, start = null) {
+  if (Array.isArray(start) && start.length >= 2 && Number.isFinite(start[0]) && Number.isFinite(start[1])) {
+    const sr = Number(start[0]);
+    const sc = Number(start[1]);
+    return [sr, isBossRound && bossSide === 'R' && sc < 10 ? 20 - sc : sc];
+  }
+  const upper = gate === 'upper';
+  if (isBossRound) return [upper ? 5 : 2, 10];
+  return [upper ? 12 : 9, 10];
+}
+
+function staticVisiblePath(gpaths, deployField, gate, fly) {
+  const upper = gate === 'upper';
+  if (deployField === 'normal') {
+    const start = upper ? [12, 10] : [9, 10];
+    const end = [9, 2];
+    if (fly) return traceLine([start, end]);
+    const key = `${start[0]},${start[1]}->${end[0]},${end[1]}`;
+    return Array.isArray(gpaths[key]) ? gpaths[key] : traceLine([start, end]);
+  }
+  const right = deployField === 'bossR';
+  const start = upper ? [5, 10] : [2, 10];
+  const end = right ? [2, 18] : [2, 2];
+  if (fly) return traceLine([start, end]);
+  const keyPrimary = `${start[0]},${start[1]}->${end[0]},${end[1]}`;
+  const keyAlt = right ? `${start[0]},${start[1]}->1,17` : `${start[0]},${start[1]}->1,3`;
+  if (Array.isArray(gpaths[keyPrimary])) return gpaths[keyPrimary];
+  if (Array.isArray(gpaths[keyAlt])) return gpaths[keyAlt];
+  return traceLine([start, end]);
+}
+
+function resolveDisabledBonds(mObj, pub) {
+  if (Array.isArray(pub?.disabledBonds)) return new Set(pub.disabledBonds);
+  return new Set([
+    ...(Array.isArray(mObj?.disabledBonds) ? mObj.disabledBonds : []),
+    ...(Array.isArray(mObj?.disabledBonds?.drawn) ? mObj.disabledBonds.drawn : []),
+    ...(Array.isArray(mObj?.disabledBonds?.staticOff) ? mObj.disabledBonds.staticOff : []),
+    ...(Array.isArray(mObj?.staticInactiveBonds) ? mObj.staticInactiveBonds : []),
+  ]);
+}
 
 function makeRng(seed) {
   let s = (seed >>> 0) || 1;
@@ -216,8 +322,15 @@ function resolvePieceRec(gd, ps, p) {
   if (!p) return null;
   if (p.kind === 'token') return gd.token(p.id) || null;
   if (p.kind === 'item') return gd.item(p.id) || null;
-  const raw = gd.chess(p.id);
+  let raw = gd.chess(p.id);
   if (!raw) return null;
+  if (ps && typeof ps.fieldRecord === 'function') {
+    try {
+      raw = ps.fieldRecord(raw) || raw;
+    } catch {
+      // Keep base record if stand-in lookup fails
+    }
+  }
   if (ps && typeof ps.loadoutFor === 'function') {
     try {
       return loadoutRecord(raw, ps.loadoutFor(raw)) || raw;
@@ -514,17 +627,30 @@ export function fillPrepMasks(ps, own, slots, masks, context) {
   }
 }
 
-function encodeWave(gd, roundIndex, own, waveObj, full, bucket) {
+function encodeWave(gd, roundIndex, own, waveObj, full, bucket, opts = {}) {
   // ---- Wave tokens (16x16) ----
+  const isBossRound = Boolean(opts.isBossRound);
+  const bossSide = opts.bossSide === 'R' ? 'R' : 'L';
   const modeKnown = gd.modeId === 'mode_multi_abyss' || /^mode_single_\d+$/.test(gd.modeId);
   const scale = (full || modeKnown) && typeof gd.enemyScale === 'function' ? gd.enemyScale(roundIndex) : null;
   const liveHpMul = Number(scale?.hpMul ?? 1.0);
   const liveAtkMul = Number(scale?.atkMul ?? 1.0);
   const liveSpdMul = Number(scale?.speedMul ?? 1.0);
 
-  const routesArr = Array.isArray(waveObj?.routes) ? waveObj.routes : [];
-  // The OCR field carries enemy names. Drop server timing, route, per-spawn modifiers and bounty.
-  const spawnsArr = full ? (waveObj?.spawns ?? []) : (own.nextEnemies ?? []).map(({ enemyKey }) => ({ enemyKey }));
+  const routesArr = full && Array.isArray(waveObj?.routes) ? waveObj.routes : [];
+  // In visible mode, read only player-visible preview fields (never hidden wave.spawns timing/mods/bounty).
+  const spawnsArr = full
+    ? (waveObj?.spawns ?? [])
+    : (own.nextEnemies ?? []).map((s) => ({
+        enemyKey: s.enemyKey,
+        count: s.count,
+        gate: s.gate,
+        fly: s.fly,
+        elite: s.elite,
+        boss: s.boss,
+        tag: s.tag,
+        start: s.start,
+      }));
   const wGroups = new Map();
   let totalSpawns = 0;
   let flyCount = 0;
@@ -534,32 +660,42 @@ function encodeWave(gd, roundIndex, own, waveObj, full, bucket) {
     const e = gd.enemy(s.enemyKey);
     const est = e?.stats || {};
     const cnt = Math.max(1, Number(s.count || 1));
-    const isFly = Boolean(e?.isFlyEnemy || est.motion === 'FLY');
-    const isElite = Boolean((full ? e?.levelType : e?.rank) === 'ELITE' || s.tag === 'elite');
-    const isBossUnit = Boolean((full ? e?.levelType : e?.rank) === 'BOSS' || s.tag === 'boss');
+    const rank = e?.rank ?? e?.levelType;
+    const isFly = Boolean(s.fly || e?.isFlyEnemy || est.motion === 'FLY');
+    const isBossUnit = Boolean(s.boss || rank === 'BOSS' || s.tag === 'boss');
+    const isElite = Boolean(s.elite || rank === 'ELITE' || s.tag === 'elite' || isBossUnit);
     totalSpawns += cnt;
     if (isFly) flyCount += cnt;
     if (isElite) eliteCount += cnt;
-    const rIdx = Number(s.routeIndex ?? 0);
-    const gk = `${s.enemyKey}|${rIdx}`;
-    const tSpawn = Number(s.time ?? s.t ?? 0);
-    const rt = routesArr[rIdx];
-    const startPt = Array.isArray(rt?.start) ? rt.start : [0, 0];
+    let gk;
+    let tSpawn = 0;
+    let startPt = [0, 0];
+    if (full) {
+      const rIdx = Number(s.routeIndex ?? 0);
+      gk = `${s.enemyKey}|${rIdx}`;
+      tSpawn = Number(s.time ?? s.t ?? 0);
+      const rt = routesArr[rIdx];
+      startPt = Array.isArray(rt?.start) ? rt.start : [0, 0];
+    } else {
+      const gateKey = s.gate === 'upper' ? 'upper' : 'lower';
+      gk = `${s.enemyKey}|${gateKey}`;
+      startPt = gateStartRC(gateKey, isBossRound, bossSide, isBossUnit ? s.start : null);
+    }
     let g = wGroups.get(gk);
     if (!g) {
       g = {
         enemyKey: s.enemyKey,
         count: 0,
-        hp: Number(est.maxHp || 1000) * liveHpMul * Number(s.mods?.hpMul ?? 1.0),
-        atk: Number(est.atk || 200) * liveAtkMul * Number(s.mods?.atkMul ?? 1.0),
+        hp: Number(est.maxHp || 1000) * liveHpMul * Number(full ? (s.mods?.hpMul ?? 1.0) : 1.0),
+        atk: Number(est.atk || 200) * liveAtkMul * Number(full ? (s.mods?.atkMul ?? 1.0) : 1.0),
         def: Number(est.def || 0),
         res: Number(est.res || 0),
-        spd: Number(est.moveSpeed || 1.0) * liveSpdMul * Number(s.mods?.speedMul ?? 1.0),
+        spd: Number(est.moveSpeed || 1.0) * liveSpdMul * Number(full ? (s.mods?.speedMul ?? 1.0) : 1.0),
         isFly: isFly ? 1.0 : 0.0,
         isElite: isElite ? 1.0 : 0.0,
         isBoss: isBossUnit ? 1.0 : 0.0,
-        isBounty: s.bounty ? 1.0 : 0.0,
-        lpReduce: full ? Number(est.lifePointReduce || 1) : Number(est.lpr ?? 0),
+        isBounty: full && s.bounty ? 1.0 : 0.0,
+        lpReduce: Number(est.lpr ?? est.lifePointReduce ?? 0),
         tMin: tSpawn,
         tMax: tSpawn,
         gateR: Number(startPt[0] || 0),
@@ -633,10 +769,19 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
 
   const roundIndex = Math.max(1, Number(mObj.round || 1));
   const bossRound = Math.max(1, Number(gd.bossRound || 14));
+  const hiddenRound = Math.max(bossRound + 1, Number(gd.hiddenRound || 15));
   const isBossRound = roundIndex >= bossRound;
+  const activeBossId =
+    roundIndex >= hiddenRound
+      ? (pub.hiddenBossId || mObj.hiddenBossId || pub.bossId || mObj.bossId)
+      : (pub.bossId || mObj.bossId);
   const deployField = mObj.deployFieldOf(ps);
   const bossSide = deployField === 'bossR' ? 'R' : 'L';
   const deployMap = ps.deployMap();
+
+  const waveObj = full ? mObj.wave || mObj.bossGroupOf?.(ps)?.wave : null;
+  const { liveHpMul, liveAtkMul, liveSpdMul, totalSpawns, flyCount, eliteCount, waveTokens, waveMask, waveIds } =
+    encodeWave(gd, roundIndex, own, waveObj, full, vocab.enemy, { isBossRound, bossSide });
 
   const slots = tacticalSlots(ps);
   const { benchSlots, boardSlots, boardPieces, boardCoords, equipSlots } = slots;
@@ -773,38 +918,127 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
   const isBossBody = new Uint8Array(NUM_TILES);
   const isBossStrike = new Uint8Array(NUM_TILES);
   try {
-    const fm = full ? fieldModel(mObj, ps, true) : null;
-    for (const rt of fm?.routes || []) {
-      const tiles = rt.tiles || [];
-      const len = Math.max(1, tiles.length - 1);
-      const weight = Math.min(5.0, (Number(rt.n || 1) * Number(rt.hp || 1000)) / 50000.0);
-      for (let i = 0; i < tiles.length; i++) {
-        const [r, c] = parseKey(tiles[i]);
-        const ti = tileIndex(r, c);
-        if (ti < 0) continue;
-        if (rt.fly) {
-          isFlyRoute[ti] = 1;
-          flyFlow[ti] += weight;
-        } else {
-          isGroundRoute[ti] = 1;
-          groundFlow[ti] += weight;
+    if (full) {
+      const fm = fieldModel(mObj, ps, true);
+      for (const rt of fm?.routes || []) {
+        const tiles = rt.tiles || [];
+        const len = Math.max(1, tiles.length - 1);
+        const weight = Math.min(5.0, (Number(rt.n || 1) * Number(rt.hp || 1000)) / 50000.0);
+        for (let i = 0; i < tiles.length; i++) {
+          const [r, c] = parseKey(tiles[i]);
+          const ti = tileIndex(r, c);
+          if (ti < 0) continue;
+          if (rt.fly) {
+            isFlyRoute[ti] = 1;
+            flyFlow[ti] += weight;
+          } else {
+            isGroundRoute[ti] = 1;
+            groundFlow[ti] += weight;
+          }
+          routeProgSum[ti] += i / len;
+          routeProgCnt[ti] += 1;
         }
-        routeProgSum[ti] += i / len;
-        routeProgCnt[ti] += 1;
       }
-    }
-    if (fm?.lead?.tiles) {
-      for (const k of fm.lead.tiles) {
-        const [r, c] = parseKey(k);
-        const ti = tileIndex(r, c);
-        if (ti >= 0) isBossBody[ti] = 1;
+      if (fm?.lead?.tiles) {
+        for (const k of fm.lead.tiles) {
+          const [r, c] = parseKey(k);
+          const ti = tileIndex(r, c);
+          if (ti >= 0) isBossBody[ti] = 1;
+        }
       }
-    }
-    if (fm?.lead?.strike) {
-      for (const k of fm.lead.strike) {
-        const [r, c] = parseKey(k);
-        const ti = tileIndex(r, c);
-        if (ti >= 0) isBossStrike[ti] = 1;
+      if (fm?.lead?.strike) {
+        for (const k of fm.lead.strike) {
+          const [r, c] = parseKey(k);
+          const ti = tileIndex(r, c);
+          if (ti >= 0) isBossStrike[ti] = 1;
+        }
+      }
+    } else if (st) {
+      // Plan-A visible routes & boss zones: computed strictly from static stage geometry,
+      // visible enemy previews (gate, fly, count), and active public boss ID — zero wave.spawns access.
+      const gpaths = st.groundPathsWithDevices || st.groundPaths || {};
+      const pushVisibleRoute = (tilesRC, fly, weight) => {
+        const ownTiles = [];
+        for (const pt of tilesRC) {
+          const [r, c] = boardTileOf(deployField, pt[0], pt[1]);
+          if (r >= FIELD.r0 && r <= FIELD.r1 && c >= 0 && c <= FIELD.c1) ownTiles.push([r, c]);
+        }
+        if (ownTiles.length > 1) ownTiles.pop();
+        if (!ownTiles.length) return;
+        const denom = Math.max(1, ownTiles.length - 1);
+        for (let i = 0; i < ownTiles.length; i++) {
+          const ti = tileIndex(ownTiles[i][0], ownTiles[i][1]);
+          if (ti < 0) continue;
+          if (fly) {
+            isFlyRoute[ti] = 1;
+            flyFlow[ti] += weight;
+          } else {
+            isGroundRoute[ti] = 1;
+            groundFlow[ti] += weight;
+          }
+          routeProgSum[ti] += i / denom;
+          routeProgCnt[ti] += 1;
+        }
+      };
+      const massByLane = new Map();
+      let bossPreview = null;
+      for (const s of own.nextEnemies || []) {
+        if (!s || !s.enemyKey || s.tag === 'part') continue;
+        const e = gd.enemy(s.enemyKey);
+        const est = e?.stats || {};
+        const rank = e?.rank ?? e?.levelType;
+        const isBossUnit = Boolean(s.boss || rank === 'BOSS' || s.tag === 'boss');
+        if (isBossUnit && !bossPreview) bossPreview = s;
+        if (isBossUnit && SELF_BOUND_SET.has(s.enemyKey)) continue;
+        const cnt = Math.max(1, Number(s.count || 1));
+        const gateKey = s.gate === 'upper' ? 'upper' : 'lower';
+        const isHover = HOVER_SET.has(s.enemyKey);
+        const isFly = Boolean(s.fly || e?.isFlyEnemy || est.motion === 'FLY');
+        const laneKey = `${gateKey}|${isFly && !isHover ? 'fly' : isHover ? 'hover' : 'ground'}`;
+        const hp = isBossUnit ? 40000 : Number(est.maxHp || 1000) * liveHpMul;
+        const nEff = isBossUnit ? 10 : cnt;
+        massByLane.set(laneKey, (massByLane.get(laneKey) || 0) + nEff * hp);
+      }
+      let hasGround = false;
+      for (const [laneKey, mass] of massByLane.entries()) {
+        const [gateKey, kindKey] = laneKey.split('|');
+        const weight = Math.min(5.0, mass / 50000.0);
+        const path = staticVisiblePath(gpaths, deployField, gateKey, kindKey === 'fly');
+        const isAir = kindKey !== 'ground';
+        if (!isAir) hasGround = true;
+        pushVisibleRoute(path, isAir, weight);
+      }
+      if (!hasGround && deployField === 'normal') {
+        const fallbackW = Math.min(5.0, (3 * 3000) / 50000.0);
+        pushVisibleRoute(staticVisiblePath(gpaths, 'normal', 'lower', false), false, fallbackW);
+        pushVisibleRoute(staticVisiblePath(gpaths, 'normal', 'upper', false), false, fallbackW);
+      }
+      if (isBossRound) {
+        const bossKey = bossPreview?.enemyKey || (activeBossId ? gd.boss?.(activeBossId)?.enemyKey : null);
+        const bRec = bossKey ? gd.enemy(bossKey) : null;
+        if (bossKey && bRec && SELF_BOUND_SET.has(bossKey)) {
+          const start = gateStartRC('lower', true, bossSide, bossPreview?.start || [3, 10]);
+          const area = normHitArea(bRec.hitArea);
+          for (const k of bodyKeys({ x: start[1], y: start[0], hitArea: area, side: 'enemy' })) {
+            const [r, c] = boardTileOf(deployField, Math.floor(k / SIM_COLS), k % SIM_COLS);
+            const ti = tileIndex(r, c);
+            if (ti >= 0) isBossBody[ti] = 1;
+          }
+          if (PLUS_STRIKE_SET.has(bossKey)) {
+            const strike = Number(bRec.stats?.rangeRadius) || 0;
+            if (strike > 0) {
+              const [lr, lc] = boardTileOf(deployField, start[0], start[1]);
+              for (let r = FIELD.r0; r <= FIELD.r1; r++) {
+                for (let c = FIELD.c0; c <= FIELD.c1; c++) {
+                  if ((r - lr) ** 2 + (c - lc) ** 2 <= strike ** 2 + 1e-9) {
+                    const ti = tileIndex(r, c);
+                    if (ti >= 0) isBossStrike[ti] = 1;
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
   } catch {
@@ -845,23 +1079,41 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
   // ---- Bonds, owned copies, teammate info ----
   const ownedBondMap = new Map();
   let totalLayers = 0;
+  let activeLayers = 0;
   let maxBondTier = 0;
   for (const b of own.bonds || []) {
     if (!b?.bondId) continue;
     ownedBondMap.set(b.bondId, b);
-    totalLayers += Number(b.layers || 0);
+    const l = Math.max(0, Number(b.layers || 0));
+    totalLayers += l;
+    if (Number(b.tier || 0) > 0) activeLayers += l;
     if (Number(b.tier || 0) > maxBondTier) maxBondTier = Number(b.tier || 0);
   }
-  const disabledSet = new Set([
-    ...(mObj.disabledBonds?.drawn || []),
-    ...(mObj.disabledBonds?.staticOff || []),
-  ]);
+  const disabledSet = resolveDisabledBonds(mObj, pub);
+  // Count ONLY non-golden copies for 3-merge detection (matching live_observation.py and merge rules),
+  // and separately track total pool copies held by the player (golden chess = 3, golden item = 2).
   const ownedBaseCounts = new Map();
+  const ownHeldChess = new Map();
+  const ownHeldItems = new Map();
   for (const p of [...benchSlots, ...boardSlots]) {
-    if (p && p.kind === 'chess') {
+    if (!p) continue;
+    if (p.kind === 'chess') {
       const b = gd.baseIdOf(p.id);
-      ownedBaseCounts.set(b, (ownedBaseCounts.get(b) || 0) + 1);
+      const isGold = Boolean(gd.isGolden(p.id));
+      if (!isGold) ownedBaseCounts.set(b, (ownedBaseCounts.get(b) || 0) + 1);
+      ownHeldChess.set(b, (ownHeldChess.get(b) || 0) + (isGold ? 3 : 1));
     }
+    for (const it of p.items || []) {
+      const itId = typeof it === 'string' ? it : it?.id || '';
+      if (!itId) continue;
+      const ib = gd.baseIdOf(itId);
+      ownHeldItems.set(ib, (ownHeldItems.get(ib) || 0) + (gd.isGolden(itId) ? 2 : 1));
+    }
+  }
+  for (const it of equipSlots) {
+    if (!it || it.kind !== 'item') continue;
+    const ib = gd.baseIdOf(it.id);
+    ownHeldItems.set(ib, (ownHeldItems.get(ib) || 0) + (gd.isGolden(it.id) ? 2 : 1));
   }
 
   // Teammates (full vs blind)
@@ -904,7 +1156,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       tHighTier / 8.0,
       Math.min(1.0, Number(topB?.count || 0) / 10.0),
       Math.min(1.0, Number(topB?.tier || 0) / 4.0),
-      Math.min(2.0, tLayers / 100.0),
+      symlog(Math.max(0, tLayers)) / LAYER_SYMLOG_SCALE,
       Math.min(3.0, Number(tm.stats?.bossDamage || 0) / 1_000_000.0),
       Math.min(3.0, Number(tm.stats?.dmgDealt || 0) / 1_000_000.0),
       tm.bandId === 'band_sarkazb' ? 1.0 : 0.0,
@@ -974,15 +1226,15 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       const itId = typeof itemsArr[k] === 'string' ? itemsArr[k] : itemsArr[k]?.id || '';
       if (k < MAX_UNIT_ITEMS) hashedItems[k] = vocab.item(itId);
       const irec = gd.item(itId);
-      const ibb = irec?.stats || irec?.bb || {};
-      itemAtk += Number(ibb.atk || ibb.ATK || 0);
-      itemHp += Number(ibb.maxHp || ibb.max_hp || ibb.MAX_HP || 0);
-      itemAspd += Number(ibb.attackSpeed || ibb.attack_speed || ibb.ASPD || 0);
-      itemDef += Number(ibb.def || ibb.DEF || 0);
-      itemRes += Number(ibb.res || ibb.magicResistance || ibb.RES || 0);
+      const delta = extractItemStatDelta(irec, stats);
+      itemAtk += delta.atk;
+      itemHp += delta.hp;
+      itemAspd += delta.aspd;
+      itemDef += delta.def;
+      itemRes += delta.res;
       if (irec?.giveBondId || irec?.canGiveBond) itemGrantBond = 1.0;
     }
-    const atkVal = Number(stats.atk || 0) + itemAtk;
+    const atkVal = Math.max(0, (Number(stats.atk || 0) + itemAtk) * Math.max(0.2, 1.0 + itemAspd / 100.0));
     const batVal = Math.max(0.2, Number(stats.bat || 1.0));
     const approxDps = atkVal / batVal / 1000.0;
 
@@ -1041,12 +1293,12 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       Math.min(1.5, rs.side / 3.0),
       rs.selfOnly,
       canHighGroundRec(rec) ? 1.0 : 0.0,
-      Math.min(1.0, bondHits / 10.0),
+      symlog(Math.max(0, bondHits)) / BOND_HITS_SYMLOG_SCALE,
       Math.min(1.0, (ownedBaseCounts.get(base) || 0) / 3.0),
-      Math.min(2.0, itemAtk / 1000.0),
-      Math.min(2.0, itemHp / 5000.0),
-      Math.min(2.0, itemAspd / 100.0),
-      Math.min(2.0, itemDef / 500.0),
+      symlog(itemAtk) / 7.0,
+      symlog(itemHp) / 8.0,
+      symlog(itemAspd) / 4.0,
+      symlog(itemDef) / 6.0,
       itemGrantBond,
       tm ? tm.isInf : 0.0,
       tm ? tm.isMire : 0.0,
@@ -1095,8 +1347,8 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       occBlocker[ti] ? 1.0 : 0.0,
       occHealer[ti] ? 1.0 : 0.0,
       occGolden[ti] ? 1.0 : 0.0,
-      Math.min(5.0, allyDpsCover[ti]),
-      Math.min(5.0, allyAirCover[ti]),
+      symlog(Math.max(0, allyDpsCover[ti])),
+      symlog(Math.max(0, allyAirCover[ti])),
       Math.min(1.0, allyHealCover[ti] / 3.0),
     ]);
     tileIds.push(vocab.tile(tm.tKey));
@@ -1124,11 +1376,12 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
     const nextThresh = thresholds.find((th) => th > cnt) ?? 0;
     const gap = nextThresh > 0 ? nextThresh - cnt : 0;
     const maxReached = thresholds.length > 0 && cnt >= thresholds[thresholds.length - 1] ? 1.0 : 0.0;
+    const layersSymlog = symlog(Math.max(0, layers)) / LAYER_SYMLOG_SCALE;
     bondTokens.push([
       1.0,
       Math.min(1.0, cnt / 10.0),
       Math.min(1.0, tier / 4.0),
-      Math.min(2.0, layers / 60.0),
+      layersSymlog,
       nextThresh / 10.0,
       gap / 10.0,
       maxReached,
@@ -1138,7 +1391,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       tier > 0 ? 1.0 : 0.0,
       cnt > 0 ? 1.0 : 0.0,
       Math.min(1.0, thresholds.length / 4.0),
-      0.0,
+      tier > 0 ? layersSymlog : 0.0,
       0.0,
       0.0,
       0.0,
@@ -1161,14 +1414,32 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       continue;
     }
     const isChess = s.kind === 'chess';
-    const rec = isChess ? gd.chess(s.id) : gd.item(s.id);
+    const rec = resolvePieceRec(gd, ps, { kind: s.kind, id: s.id }) || (isChess ? gd.chess(s.id) : gd.item(s.id));
     const stats = rec?.stats || {};
     const base = isChess ? gd.baseIdOf(s.id) : s.id;
     const bonds = rec?.bonds || [];
     const ownedCopies = ownedBaseCounts.get(base) || 0;
     const mateCopies = isBlind ? 0 : teammateBaseCounts.get(base) || 0;
     const bondHits = bonds.reduce((acc, bId) => acc + Number(ownedBondMap.get(bId)?.count || 0), 0);
-    const poolLeft = full ? Number(mObj.pool?.remaining?.(base) ?? 0) : 0;
+    let poolLeft = 0;
+    if (full) {
+      if (isChess) {
+        poolLeft = mObj.pool?.has?.(base)
+          ? Number(mObj.pool.left(base))
+          : ps.diyStock?.has?.(base)
+            ? Number(ps.diyStock.left(base))
+            : 0;
+      } else {
+        const il = mObj.itemPool?.left?.(s.id);
+        poolLeft = Number.isFinite(il) ? Number(il) : 0;
+      }
+    } else if (isChess) {
+      const cap = typeof gd.poolCopies === 'function' ? Number(gd.poolCopies(base) || 0) : 0;
+      poolLeft = Math.max(0, cap - (ownHeldChess.get(base) || 0));
+    } else {
+      const icap = typeof gd.itemPoolCopies === 'function' ? gd.itemPoolCopies(s.id) : null;
+      poolLeft = icap != null ? Math.max(0, Number(icap) - (ownHeldItems.get(gd.baseIdOf(s.id)) || 0)) : 0;
+    }
     shopTokens.push([
       1.0,
       isChess ? 1.0 : 0.0,
@@ -1190,11 +1461,11 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       Math.min(2.0, Number(stats.bat || 1.0) / 2.0),
       Math.min(1.0, ownedCopies / 3.0),
       ownedCopies === 2 ? 1.0 : 0.0,
-      Math.min(1.0, bondHits / 10.0),
+      symlog(Math.max(0, bondHits)) / BOND_HITS_SYMLOG_SCALE,
       0.0,
       bonds.length / 4.0,
       Math.min(1.0, poolLeft / 12.0),
-      rec?.giveBondId ? 1.0 : 0.0,
+      rec?.giveBondId || rec?.canGiveBond ? 1.0 : 0.0,
       Math.min(1.0, mateCopies / 6.0),
       primaryMask[BUY_BASE + i],
       0.0,
@@ -1256,10 +1527,8 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
       const rBase = gd.baseIdOf(rewardSlot.id);
       if ((ownedBaseCounts.get(rBase) || 0) === 2) rewardMerge = 1.0;
       const rRec = gd.chess(rewardSlot.id);
-      rewardBondHits = Math.min(
-        1.0,
-        (rRec?.bonds || []).reduce((acc, bId) => acc + Number(ownedBondMap.get(bId)?.count || 0), 0) / 10.0
-      );
+      const rHits = (rRec?.bonds || []).reduce((acc, bId) => acc + Number(ownedBondMap.get(bId)?.count || 0), 0);
+      rewardBondHits = symlog(Math.max(0, rHits)) / BOND_HITS_SYMLOG_SCALE;
     }
     choiceTokens.push([
       1.0,
@@ -1304,17 +1573,13 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
     choiceMask.push(1);
   }
 
-  const waveObj = full ? mObj.wave || mObj.bossGroupOf?.(ps)?.wave : null;
-  const { liveHpMul, liveAtkMul, liveSpdMul, totalSpawns, flyCount, eliteCount, waveTokens, waveMask, waveIds } =
-    encodeWave(gd, roundIndex, own, waveObj, full, vocab.enemy);
-
   // ---- Global vec (64) & Global IDs (4) ----
   const alivePlayers = !full ? (pub.players || []).filter(p => p.alive) : typeof mObj.alivePlayers === 'function' ? mObj.alivePlayers() : [];
   const teamHpTotal = isBlind
     ? 0
     : alivePlayers.reduce((acc, p) => acc + Math.max(0, Number(p?.lp || 0)), 0);
   const cmdV = ps.command ? commandView(ps) : null;
-  const factionSet = new Set((mObj.factions || []).map(String));
+  const factionSet = new Set((pub.factions || mObj.factions || []).map(String));
   const spawnDenom = Math.max(1, totalSpawns);
   const boardCount = boardPieces.length;
   const benchCount = benchSlots.filter(Boolean).length;
@@ -1322,7 +1587,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
 
   const globalIds = [
     vocab.stage(mObj.stageId),
-    vocab.boss(pub.bossId || mObj.bossId),
+    vocab.boss(activeBossId),
     vocab.band(own.bandId),
     vocab.card(cmdV?.effectId || ''),
   ];
@@ -1337,10 +1602,10 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
     bossSide === 'R' ? 1.0 : 0.0,
     Math.min(1.0, (isBlind ? Number(ps.alive) : alivePlayers.length) / 4.0),
     0.0,
-    Math.min(2.0, Number(own.funds || 0) / 50.0),
+    symlog(Math.max(0, Number(own.funds || 0))) / FUNDS_SYMLOG_SCALE,
     Number(own.shop?.level || 1) / 6.0,
     Math.min(2.0, Number(own.shop?.upgradePrice || 0) / 15.0),
-    Number(own.shop?.refreshPrice || 1) / 5.0,
+    Number(own.shop?.refreshPrice ?? 1) / 5.0,
     own.shop?.frozen ? 1.0 : 0.0,
     own.bandId === 'band_cannot' ? 1.0 : 0.0,
     Math.min(2.0, Math.max(0, Number(ps.lp || 0)) / 45.0),
@@ -1361,7 +1626,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
     own.shop?.rewardOffer ? 1.0 : 0.0,
     Math.min(1.0, (own.bonds || []).filter((b) => (b.tier || 0) > 0).length / 10.0),
     maxBondTier / 4.0,
-    Math.min(2.0, totalLayers / 100.0),
+    symlog(Math.max(0, totalLayers)) / LAYER_SYMLOG_SCALE,
     Math.min(1.0, Number(cmdV?.cooldown || 0) / 5.0),
     ...FACTION_KEYS.map((fk) => (factionSet.has(fk) ? 1.0 : 0.0)),
     Math.min(2.0, totalSpawns / 40.0),
@@ -1374,7 +1639,7 @@ function encodeTacticalObservation(pid, kind, mObj, context, views = null) {
     hasGrass,
     hasSpeedup,
     hasInfection,
-    0.0,
+    symlog(Math.max(0, activeLayers)) / LAYER_SYMLOG_SCALE,
     0.0,
     0.0,
     0.0,
@@ -1448,20 +1713,28 @@ function projectVisible(raw) {
       offset += width;
     }
   }
-  raw.writeInt32LE(0, 4 * (F32_COUNT + 1));
   raw.writeInt32LE(0, 4 * (F32_COUNT + 3));
 }
 
 export function projectRecordedVisibility(raw, state, gd, pid) {
   const vocab = getCatalogVocab(gd);
+  const roundIndex = Math.max(1, state.round);
+  const bossRound = Math.max(1, Number(gd.bossRound || 14));
+  const hiddenRound = Math.max(bossRound + 1, Number(gd.hiddenRound || 15));
+  const isBossRound = roundIndex >= bossRound;
+  const activeBossId =
+    roundIndex >= hiddenRound
+      ? (state.public?.hiddenBossId || state.public?.bossId)
+      : state.public?.bossId;
   const { waveTokens, waveMask, waveIds, flyCount, eliteCount, totalSpawns, liveHpMul, liveAtkMul, liveSpdMul } =
-    encodeWave(gd, Math.max(1, state.round), state.own, null, false, vocab.enemy);
+    encodeWave(gd, roundIndex, state.own, null, false, vocab.enemy, { isBossRound, bossSide: 'L' });
   const waveOffset = F32_COUNT - NUM_WAVES * WAVE_FEAT_DIM;
   for (let i = 0; i < NUM_WAVES; i++) {
     for (let j = 0; j < WAVE_FEAT_DIM; j++) raw.writeFloatLE(waveTokens[i][j], 4 * (waveOffset + i * WAVE_FEAT_DIM + j));
     raw.writeInt32LE(waveIds[i], 4 * (F32_COUNT + I32_COUNT - NUM_WAVES + i));
     raw[4 * (F32_COUNT + I32_COUNT) + NUM_BONDS + NUM_SHOP + NUM_UNITS + NUM_CHOICES + NUM_TEAMMATES + i] = waveMask[i];
   }
+  raw.writeInt32LE(vocab.boss(activeBossId), 4 * (F32_COUNT + 1));
   raw.writeFloatLE(Math.min(3, liveHpMul / 5), 25 * 4);
   raw.writeFloatLE(Math.min(3, liveAtkMul / 3), 26 * 4);
   raw.writeFloatLE(liveSpdMul / 1.5, 27 * 4);

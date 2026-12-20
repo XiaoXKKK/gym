@@ -204,10 +204,34 @@
       "zero": "only an observed empty schedule"
     },
     "pool_remaining": {
-      "official_ocr": "unavailable",
-      "web_human": "not in private shop",
-      "bot": "full mode reads pool.remaining",
-      "zero": "only a known depleted pool"
+      "official_ocr": "derived from public pool cap minus owned copies (or live scouting)",
+      "web_human": "pool cap minus visible held copies",
+      "bot": "visible mode uses cap minus own held; full mode reads pool.left",
+      "zero": "depleted stock"
+    },
+    "disabled_bonds": {
+      "official_ocr": "match start banned bonds",
+      "web_human": "public.disabledBonds",
+      "bot": "public.disabledBonds",
+      "zero": "not disabled"
+    },
+    "factions": {
+      "official_ocr": "match start special enemy types",
+      "web_human": "public.factions",
+      "bot": "public.factions",
+      "zero": "type not drawn"
+    },
+    "boss_id": {
+      "official_ocr": "match start assault boss (R1-14) / hidden boss (R15)",
+      "web_human": "public.bossId (R1-14) / public.hiddenBossId (R15)",
+      "bot": "active public bossId for current round",
+      "zero": "unknown boss"
+    },
+    "enemy_previews": {
+      "official_ocr": "enemy preview list with estimated count and upper/lower gate",
+      "web_human": "own.nextEnemies (enemyKey, count, gate, fly, elite, boss, start)",
+      "bot": "own.nextEnemies public preview (no hidden spawn timing)",
+      "zero": "observed empty preview"
     },
     "shop_slots[].slot_index": {
       "official_ocr": "position of card ROI",
@@ -337,20 +361,9 @@
     }
   },
   "hidden_columns": {
-    "tile_tokens": [
-      14,
-      15,
-      16,
-      17,
-      18,
-      19,
-      20
-    ],
-    "unit_tokens": [
-      43
-    ],
+    "tile_tokens": [],
+    "unit_tokens": [],
     "shop_tokens": [
-      23,
       25
     ],
     "teammate_tokens": [
@@ -379,30 +392,17 @@
     "wave_tokens": [
       10,
       12,
-      13,
-      14,
-      15
+      13
     ],
     "choice_tokens": [
-      9,
       16,
       17
     ],
     "global_vec": [
       28,
-      35,
-      36,
-      37,
-      38,
-      39,
-      40,
-      41,
-      42,
-      43
+      35
     ],
-    "bond_tokens": [
-      7
-    ]
+    "bond_tokens": []
   },
   "equip_consumes": [
     "use_equip_bond_layer",
